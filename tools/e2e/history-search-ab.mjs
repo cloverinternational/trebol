@@ -8,10 +8,14 @@
  * synthetic. Because the provider is scripted, this cannot show whether a real model would
  * choose the tool unprompted.
  *
- *   node tools/e2e/history-search-ab.mjs [--base <checkout at the baseline commit>]
+ *   node tools/e2e/history-search-ab.mjs [--base <checkout at the baseline commit>] [--live <provider/model>]
+ * `--live` adds an arm with the default search subagent on, its child running on a real model with
+ * your Pi credentials (one model run per task; the parent stays scripted).
  */
 import { createServer } from "node:http";
-import { mkdtemp, mkdir, writeFile, rm, realpath, readdir, readFile, stat } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, rm, realpath, readdir, readFile, stat, cp } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
@@ -19,6 +23,7 @@ import { fileURLToPath } from "node:url";
 
 const repo = resolve(fileURLToPath(new URL("../../", import.meta.url)));
 const baseAt = process.argv.indexOf("--base"), base = baseAt > 0 ? resolve(process.argv[baseAt + 1]) : undefined;
+const liveAt = process.argv.indexOf("--live"), live = liveAt > 0 ? process.argv[liveAt + 1] : undefined;
 const root = await realpath(await mkdtemp(join(tmpdir(), "history-ab-"))), agent = join(root, "agent"), workspace = join(root, "workspace"), store = join(agent, "sessions", "--ws--");
 // Synthetic secrets, assembled at run time so no token-shaped literal sits in this file.
 const j = (...parts) => parts.join("");
@@ -72,10 +77,17 @@ async function runTask(arm, task) {
     res.end("data: [DONE]\n\n");
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  await writeFile(join(agent, "models.json"), JSON.stringify({ providers: { local: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "dummy", models: [{ id: "script", contextWindow: 200000, maxTokens: 2048, reasoning: false }] } } }));
+  const local = { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "dummy", models: [{ id: "script", contextWindow: 200000, maxTokens: 2048, reasoning: false }] };
+  let providers = { local };
+  if (arm.live) { // the subagent child needs real credentials; the scripted parent does not
+    if (existsSync(join(homedir(), ".pi/agent/auth.json"))) await cp(join(homedir(), ".pi/agent/auth.json"), join(agent, "auth.json"));
+    const mine = existsSync(join(homedir(), ".pi/agent/models.json")) ? JSON.parse(await readFile(join(homedir(), ".pi/agent/models.json"), "utf8")) : { providers: {} };
+    providers = { ...mine.providers, local };
+  }
+  await writeFile(join(agent, "models.json"), JSON.stringify({ providers }));
   const args = ["--model", "local/script", "--no-extensions", "--extension", join(arm.checkout, "extensions/swarm-history-vault-tools/index.ts"), "--no-tools", "--tools", "HistorySearch,HistoryGet", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-session", "--mode", "json", "--approve", "-p", `Find in history: ${task.query}`];
   const started = Date.now();
-  const child = spawn("pi", args, { cwd: workspace, env: { ...process.env, HOME: root, TMPDIR: join(root, "tmp"), PI_CODING_AGENT_DIR: agent, PI_SWARM_STATE_DIR: join(root, "state-" + arm.name), PI_SWARM_SUBAGENT: "0", PI_SWARM_NO_HOOKS: "1", PI_SWARM_HISTORY_AGENT: "off", ...arm.env }, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn("pi", args, { cwd: workspace, env: { ...process.env, ...(arm.live ? {} : { HOME: root }), TMPDIR: join(root, "tmp"), PI_CODING_AGENT_DIR: agent, PI_SWARM_STATE_DIR: join(root, "state-" + arm.name), PI_SWARM_SUBAGENT: "0", PI_SWARM_NO_HOOKS: "1", PI_SWARM_HISTORY_AGENT: "off", ...arm.env }, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "", stderr = ""; child.stdout.on("data", (b) => (stdout += b)); child.stderr.on("data", (b) => (stderr += b));
   const timer = setTimeout(() => child.kill("SIGKILL"), 120000); const code = await new Promise((r) => child.once("exit", r)); clearTimeout(timer);
   await new Promise((r) => server.close(r));
@@ -95,13 +107,14 @@ function ci(diffs) { const m = []; for (let b = 0; b < 10000; b++) { let s = 0; 
 
 try {
   await mkdir(join(root, "tmp"), { recursive: true }); await buildStore();
-  const arms = [...(base ? [{ name: "baseline", checkout: base, env: {} }] : []), { name: "indexed-legacy", checkout: repo, env: { PI_SWARM_HISTORY_RANKING: "legacy" } }, { name: "ranked", checkout: repo, env: {} }];
+  const arms = [...(base ? [{ name: "baseline", checkout: base, env: {} }] : []), { name: "indexed-legacy", checkout: repo, env: { PI_SWARM_HISTORY_RANKING: "legacy" } }, { name: "ranked", checkout: repo, env: {} },
+    ...(live ? [{ name: "ranked+subagent", checkout: repo, live: true, env: { PI_SWARM_HISTORY_AGENT: "on", PI_SWARM_HISTORY_AGENT_MODEL: live } }] : [])];
   const out = {};
   for (const arm of arms) { out[arm.name] = []; for (const task of TASKS) { const r = await runTask(arm, task); out[arm.name].push(r); console.error(arm.name, JSON.stringify(r)); } }
   const summary = {};
   for (const [name, rows] of Object.entries(out)) summary[name] = { pass: `${rows.filter((r) => r.pass).length}/${rows.length}`, complete: rows.filter((r) => r.complete).length, medianCallsToAnswer: rows.filter((r) => r.pass).map((r) => r.callsToAnswer).sort((a, z) => a - z)[Math.floor(rows.filter((r) => r.pass).length / 2)] ?? null, meanTokensToAnswer: Math.round(rows.filter((r) => r.pass).reduce((s, r) => s + r.tokensToAnswer, 0) / (rows.filter((r) => r.pass).length || 1)), meanTokensSpent: Math.round(rows.reduce((s, r) => s + r.tokensSpent, 0) / rows.length), leaked: rows.flatMap((r) => r.leaked) };
   const paired = (a, b) => { const d = out[a].map((r, i) => Number(r.pass) - Number(out[b][i].pass)); const both = out[a].map((r, i) => [r, out[b][i]]).filter(([x, y]) => x.pass && y.pass); return { passDiff: +(d.reduce((s, x) => s + x, 0) / d.length).toFixed(3), ci95: ci(d), tokensToAnswerDiffWhereBothPass: both.length ? { n: both.length, mean: Math.round(both.reduce((s, [x, y]) => s + x.tokensToAnswer - y.tokensToAnswer, 0) / both.length), ci95: ci(both.map(([x, y]) => x.tokensToAnswer - y.tokensToAnswer)) } : null }; };
-  const comparisons = { "ranked - indexed-legacy": paired("ranked", "indexed-legacy"), ...(base ? { "ranked - baseline": paired("ranked", "baseline"), "indexed-legacy - baseline": paired("indexed-legacy", "baseline") } : {}) };
+  const comparisons = { "ranked - indexed-legacy": paired("ranked", "indexed-legacy"), ...(live ? { "ranked+subagent - ranked": paired("ranked+subagent", "ranked") } : {}), ...(base ? { "ranked - baseline": paired("ranked", "baseline"), "indexed-legacy - baseline": paired("indexed-legacy", "baseline") } : {}) };
   // Spill and temp files: nothing outside the session store and the index tiers (raw copies by design) may hold a canary.
   const stray = await grepTree(root, (p) => p.startsWith(store) || /\/state-[^/]+\/history-index\//.test(p + "/"));
   console.log(JSON.stringify({ tasks: TASKS.length, summary, comparisons, canaryFilesOutsideStoreAndIndex: stray, perTask: Object.fromEntries(Object.entries(out).map(([k, v]) => [k, v.map((r) => `${r.task}:${r.pass ? "pass" : "fail"}/${r.calls}c/${r.tokensSpent}t`)])) }, null, 1));

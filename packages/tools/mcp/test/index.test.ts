@@ -85,7 +85,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     reply({ resources: [] });
     if (mode === "exit-idle") setTimeout(() => process.exit(0), 50);
     // Stays alive but closes the read end of the client's pipe: every later write raises EPIPE.
-    if (mode === "close-stdin") { process.stdin.on("error", () => {}); closeSync(0); setInterval(() => {}, 1000); }
+    // It exits on its own after 30 s, so a test that times out before manager.close() cannot leave it running.
+    if (mode === "close-stdin") { process.stdin.on("error", () => {}); closeSync(0); setTimeout(() => process.exit(0), 30000); }
     return;
   }
   if (msg.method === "tools/call") {
@@ -145,7 +146,7 @@ describe("MCP connection lifecycle", () => {
     expect(manager.connectedServers()).toEqual([]);
     expect(changes).toHaveBeenCalled();
     await manager.close();
-  });
+  }, 20_000); // spawns a process and makes three round trips: 5 s was not enough inside a fully loaded parallel run
 
   it("cancels a pending discovery that closes before it finishes", async () => {
     const changes = vi.fn();

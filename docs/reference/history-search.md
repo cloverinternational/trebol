@@ -82,7 +82,9 @@ End-to-end checks through real Pi, both with a scripted provider and no model co
 `node tools/e2e/history-search-agent.mjs` drives the default subagent (parent tool call,
 child search/read/submit, validated pick listed first, redacted), and
 `node tools/e2e/history-search-ab.mjs` compares the exact matcher with the ranked path
-on synthetic tasks. `--live <provider/model>` on the first runs the child on a real model.
+on synthetic tasks. `--live <provider/model>` on either runs the subagent's child on a real model.
+`node tools/e2e/history-search-unprompted.mjs <provider/model>` loads the whole package with a real
+model and reports whether it calls HistorySearch for prompts that only refer to earlier work.
 
 ## Lowercase compatibility tool
 

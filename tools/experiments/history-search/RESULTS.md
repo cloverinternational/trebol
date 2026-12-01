@@ -39,21 +39,26 @@ By stratum, M alone (n = 29): FULL − S1 +0.201 [+0.052, +0.352]; tool fields +
 
 ## The shipped subagent was not the preregistered one
 
-The preregistered subagent received a pre-built snapshot. The shipped one (search / read /
-submit, requested by the user) was run on the sealed set afterwards and stopped at 80 of 119
-queries. On those 80, against the first design on the same 80:
+The preregistered subagent received a pre-built snapshot. The shipped one (search / read / submit,
+requested by the user) was run on the same sealed set afterwards: 80 queries before the release,
+the remaining 39 after it, with the same harness and model (`clover-plexus/glm-5p3-flash`). The
+comparison is post hoc.
 
-| | first design | search / read / submit |
+| All 119 queries | first design | search / read / submit (shipped) |
 |---|---|---|
-| submitted a result | 71 of 80 | 80 of 80 |
-| median seconds | 27.2 | 14.8 |
-| median input tokens summed over turns | 189,226 | 54,967 |
-| session nDCG@10 (FULL on these 80: 0.689) | 0.739 | 0.779 |
-| difference from FULL, 99.375% CI over queries | +0.050 [−0.012, +0.121] | +0.090 [+0.016, +0.175] |
+| submitted a result | 104 of 119 | 119 of 119 |
+| median / 90th percentile seconds | 26.2 / 45.0 | 12.6 / 21.3 |
+| median input tokens summed over turns | 179,803 | 53,062 |
+| median output tokens | 4,475 | 1,821 |
+| session nDCG@10 (FULL: 0.683) | 0.749 | 0.792 |
+| difference from FULL, 99.375% CI over queries | +0.065 [+0.012, +0.124] | +0.109 [+0.044, +0.181] |
+| same, over sessions | [+0.008, +0.138] | [+0.028, +0.204] |
+| entry nDCG@10 (FULL: 0.014) | 0.088 | 0.116 |
+| gold entry shown in its session's top 3 | 21 of 107 | 28 of 110 |
 
-This comparison is post hoc and partial. For the shipped design, median fresh input was 19,955
-tokens, cached input 22,456, peak context 12,810, output 1,893, over 7 model turns
-(`clover-plexus/glm-5p3-flash`).
+For the shipped design the median fresh input was 13,902 tokens, cached input 28,928, peak context
+12,310, over 7 model turns. By stratum: T +0.135 [+0.053, +0.219]; M +0.030 [-0.057, +0.158],
+insufficient data.
 
 ## Checks
 
@@ -75,6 +80,13 @@ tokens, cached input 22,456, peak context 12,810, output 1,893, over 7 model tur
   with the shipped defaults and the subagent off: ranked 6/8. The two misses are the tasks whose
   answer sits only in a tool result with none of the query words in user or assistant text, which
   is the case the subagent, whose own search covers tool results, exists for.
+  With the subagent on, as shipped, and its child on `clover-plexus/glm-5p3-flash`
+  (`history-search-ab.mjs --live`): 8/8, one tool call each, 2.6 to 10.5 s per task.
+- Unprompted use, real model, whole Trebol package loaded, synthetic store, six prompts that refer
+  to earlier work without naming a tool (`tools/e2e/history-search-unprompted.mjs`,
+  `clover-plexus/glm-5p3-flash`): HistorySearch called in 6 of 6, correct answer in 6 of 6,
+  `memory_history` also called in 5, raw session files read in 0, median 12 s. One model, six
+  synthetic tasks, one run each.
 - Latency, all-workspace ranked query, subagent off: index build plus first query 3.0 s; warm
   median 196 ms; tier page cache dropped 246 ms; under `CPUQuota=50%`, `MemoryMax=1G` 519 ms warm
   and 9.0 s for a build from scratch with the raw files' page cache dropped. Index 87 MB on disk
@@ -102,6 +114,8 @@ tokens, cached input 22,456, peak context 12,810, output 1,893, over 7 model tur
 3. The shipped default (prose fields, no phrase tier) is a combination that was not itself an
    arm; its row above is post hoc.
 4. The real-Pi A/B fixtures were written by the author of the ranker.
-6. The shipped subagent was verified end to end through real Pi (`tools/e2e/history-search-agent.mjs`,
-   scripted, and once with the child on `clover-plexus/glm-5p3-flash`), not on the sealed set through the tool.
+6. The shipped subagent's sealed-set numbers come from the evaluation harness, which calls the same
+   parent function and child worker as the tool but scopes each query (as-of time, calling session
+   excluded, TaskManage entries excluded for T). The tool has no such scoping parameters, so the sealed
+   set cannot be run through the tool itself; the tool path is covered by the end-to-end checks.
 5. Cold latency was measured by dropping page cache per file, not with a system-wide flush.

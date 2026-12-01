@@ -4,7 +4,7 @@
  *   node --experimental-strip-types tools/experiments/history-search/agent-eval.ts <snapshotRoot> <gold.json> <out.json> [model] [concurrency]
  */
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { loadCorpus } from "./corpus.ts";
 import { createHistoryRanker, type HistoryDoc } from "../../../.pi/lib/tools/history-rank.ts";
 import { searchHistoryWithAgent } from "../../../.pi/lib/tools/history-agent.ts";
@@ -23,9 +23,10 @@ function usage(stdout = "") { let input = 0, output = 0, turns = 0;
   let fresh = 0, cached = 0, peak = 0;
   for (const line of stdout.split("\n")) { if (!line.includes('"usage"')) continue; try { const e = JSON.parse(line); const u = e.type === "message_end" && e.message?.role === "assistant" ? e.message.usage : undefined; if (u) { fresh += (u.input ?? 0) + (u.cacheWrite ?? 0); cached += u.cacheRead ?? 0; peak = Math.max(peak, (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0)); input += (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0); output += u.output ?? 0; turns++; } } catch { /* partial line */ } }
   return { input, fresh, cached, peak, output, turns }; }
-const out: any = { model, results: {} }; let next = 0, done = 0;
+// Resume: queries already present in the output file are kept and skipped.
+const out: any = existsSync(outPath) ? JSON.parse(readFileSync(outPath, "utf8")) : { model, results: {} }; let next = 0, done = Object.keys(out.results).length;
 async function worker() {
-  for (;;) { const q = gold[next++]; if (!q) return;
+  for (;;) { const q = gold[next++]; if (!q) return; if (out.results[q.qid]) continue;
     const docs = q.set === "T" ? noTask : corpus.docs, ranker = createHistoryRanker(q.query, { fields: "all", phraseFirst: true }); for (const d of docs) ranker.add(d);
     const ranked = ranker.finish();
     ranked.sessions = ranked.sessions.filter((s) => !q.asOf || (s.session !== q.session && (corpus.sessions.get(s.session)?.started ?? "9") < q.asOf));
