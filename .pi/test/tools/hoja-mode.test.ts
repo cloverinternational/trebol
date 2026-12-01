@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-	CLOSED_STATE_TYPES, COMMENT_BODY_LIMIT, HOJA_QUERIES, HOJA_RULE, MAX_LIMIT, buildIssueFilter, hojaTools, registerHojaMode,
+	CLOSED_STATE_TYPES, COMMENT_BODY_LIMIT, HOJA_QUERIES, HOJA_RULE, MAX_LIMIT, buildTaskFilter, hojaTools, registerHojaMode,
 } from "../../../extensions/hoja-mode/extension.ts";
 import { HojaClient } from "../../lib/claw/hoja.ts";
 
@@ -39,7 +39,7 @@ const listTool = (client: any) => hojaTools(client).find(t => t.name === "hoja_l
 const getTool = (client: any) => hojaTools(client).find(t => t.name === "hoja_get")!;
 const body = (result: { content: { text: string }[] }) => JSON.parse(result.content[0].text);
 const listCall = async (params: Record<string, unknown> = {}) => {
-	const { client, calls } = fakeClient({ issues: { nodes: issues } });
+	const { client, calls } = fakeClient({ tasks: { nodes: issues } });
 	const result = await listTool(client).execute("id", params);
 	return { result, variables: calls[0].variables, query: calls[0].query, filter: calls[0].variables.filter };
 };
@@ -98,7 +98,7 @@ describe("hoja_list", () => {
 
 	it("honours limit and reports truncation with a sentinel row", async () => {
 		for (const [count, limit, truncated] of [[0, 100, false], [100, 100, false], [101, 100, true], [6, 5, true], [5, 5, false]] as const) {
-			const { client, calls } = fakeClient({ issues: { nodes: Array.from({ length: count }, () => issues[0]) } });
+			const { client, calls } = fakeClient({ tasks: { nodes: Array.from({ length: count }, () => issues[0]) } });
 			const data = body(await listTool(client).execute("id", limit === 100 ? {} : { limit }));
 			expect(calls[0].variables.first).toBe(limit + 1);
 			expect(data.truncated).toBe(truncated);
@@ -109,7 +109,7 @@ describe("hoja_list", () => {
 
 	it.each([{ limit: 0 }, { limit: MAX_LIMIT + 1 }, { limit: 1.5 }, { updatedSince: "yesterday" }, { createdBefore: "22/10/2026" }])
 	("refuses invalid parameters locally without calling Hoja: %o", async (params) => {
-		const { client, calls } = fakeClient({ issues: { nodes: [] } });
+		const { client, calls } = fakeClient({ tasks: { nodes: [] } });
 		const result = await listTool(client).execute("id", params);
 		expect(result.isError).toBe(true);
 		expect(calls).toHaveLength(0);
@@ -125,7 +125,7 @@ describe("hoja_list", () => {
 
 describe("hoja_get", () => {
 	it("looks the issue up server-side by identifier, so age never matters", async () => {
-		const { client, calls } = fakeClient({ issues: { nodes: [detail] }, task: detail });
+		const { client, calls } = fakeClient({ tasks: { nodes: [detail] }, task: detail });
 		const result = await getTool(client).execute("id", { identifier: " trebol-1 " });
 		expect(calls[0].query).toBe(HOJA_QUERIES.get);
 		expect(calls[0].variables).toMatchObject({ id: "TREBOL-1", comments: 10 });
@@ -146,7 +146,7 @@ describe("hoja_get", () => {
 	});
 
 	it("passes the requested comment count and warns when the page may be partial", async () => {
-		const { client, calls } = fakeClient({ issues: { nodes: [detail] }, task: detail });
+		const { client, calls } = fakeClient({ tasks: { nodes: [detail] }, task: detail });
 		const data = body(await getTool(client).execute("id", { identifier: "TREBOL-1", comments: 2 }));
 		expect(calls[0].variables.comments).toBe(2);
 		expect(data.commentsNote).toContain("older ones may exist");
@@ -165,7 +165,7 @@ describe("hoja_get", () => {
 	});
 
 	it("refuses a malformed identifier or comment count without calling Hoja", async () => {
-		const { client, calls } = fakeClient({ issues: { nodes: [] } });
+		const { client, calls } = fakeClient({ tasks: { nodes: [] } });
 		for (const params of [{ identifier: "" }, { identifier: "not-an-issue" }, { identifier: "TREBOL-1", comments: 0 }, { identifier: "TREBOL-1", comments: 51 }]) {
 			expect((await getTool(client).execute("id", params)).isError).toBe(true);
 		}
@@ -183,7 +183,7 @@ describe("hoja-mode read-only guarantee", () => {
 	});
 
 	it("sends only those documents and never caller text, for a wide spread of inputs", async () => {
-		const { client, calls } = fakeClient({ issues: { nodes: [detail] }, task: detail });
+		const { client, calls } = fakeClient({ tasks: { nodes: [detail] }, task: detail });
 		const tools = hojaTools(client);
 		await tools[0].execute("id", {});
 		await tools[0].execute("id", { state: "closed", assignee: "x", project: "y", team: "z", updatedSince: "2026-01-01", limit: 3 });
@@ -204,7 +204,7 @@ describe("hoja-mode read-only guarantee", () => {
 	});
 
 	it("builds filters from fixed keys only, so no caller value can become GraphQL", () => {
-		const filter = buildIssueFilter({ state: "closed", assignee: "a", project: "p", team: "t", updatedSince: "2026-01-01", createdBefore: "2026-02-01" });
+		const filter = buildTaskFilter({ state: "closed", assignee: "a", project: "p", team: "t", updatedSince: "2026-01-01", createdBefore: "2026-02-01" });
 		expect(JSON.stringify(filter)).not.toContain("mutation");
 		const keys = (value: unknown): string[] => Array.isArray(value) ? value.flatMap(keys)
 			: typeof value !== "object" || value === null ? []
@@ -257,7 +257,7 @@ describe("hoja-mode registration", () => {
 			registerCommand: () => {},
 			on: (_event: string, handler: (event: any) => any) => { hook = handler; },
 		};
-		const { client } = fakeClient({ issues: { nodes: [] } });
+		const { client } = fakeClient({ tasks: { nodes: [] } });
 		registerHojaMode(pi, client);
 		expect(registered).toEqual(["hoja_list", "hoja_get", "hoja_project"]);
 		expect(registered.some(n => /update|create|set|delete/.test(n))).toBe(false);
@@ -301,7 +301,7 @@ describe("hoja_get resolves the identifiers the API itself issues (HOJA-523)", (
 		comments: { nodes: [] },
 	};
 
-	it("looks a current recursive identifier up through issue(id:), not the list filter", async () => {
+	it("looks a current recursive identifier up through task(id:), not the list filter", async () => {
 		const { client, calls } = fakeClient({ task: recursive });
 		const data = body(await getTool(client).execute("id", { identifier: "HOJA-416-A-5" }));
 		expect(calls[0].query).toBe(HOJA_QUERIES.get);

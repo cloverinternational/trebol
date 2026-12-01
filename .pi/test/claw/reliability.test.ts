@@ -38,7 +38,7 @@ function fakeHoja(options: { onCreate?: () => void } = {}) {
 				calls.create++;
 				options.onCreate?.();
 				const mode = (fake as any).nextCreate as string;
-				if (mode === "rejected") throw new Error("Hoja issueCreate did not succeed");
+				if (mode === "rejected") throw new Error("Hoja taskCreate did not succeed");
 				if (mode === "ambiguous-uncommitted") throw new HojaRequestError("Hoja request timed out; outcome unknown for writes.", true);
 				const id = commit(title, description, state);
 				if (mode === "ambiguous-committed") throw new HojaRequestError("Hoja request timed out; outcome unknown for writes.", true);

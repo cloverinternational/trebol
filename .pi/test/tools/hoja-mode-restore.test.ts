@@ -14,7 +14,7 @@ function instance(session: Session) {
 		registerCommand: (name: string, def: any) => { commands.set(name, def); },
 		appendEntry: (customType: string, data: unknown) => { session.entries.push({ type: "custom", customType, data }); },
 	};
-	registerHojaMode(pi, { gql: async () => ({ issues: { nodes: [] } }) } as any);
+	registerHojaMode(pi, { gql: async () => ({ tasks: { nodes: [] } }) } as any);
 	const ctx = { sessionManager: { getSessionId: () => session.id, getBranch: () => session.entries } };
 	return {
 		tools,

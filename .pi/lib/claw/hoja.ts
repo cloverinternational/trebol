@@ -69,7 +69,7 @@ export type IssueRef = { id: string; identifier: string };
 export type IssueView = {
 	id: string; identifier: string; title: string; description: string; state: string;
 	teamId: string; projectId: string; assigneeId: string; comments: string[];
-	/** Parent issue id when this is a sub-issue. `Issue.parent` and `IssueCreateInput.parentId` are both
+	/** Parent issue id when this is a sub-issue. `Task.parent` and `TaskCreateInput.parentId` are both
 	 *  supported by the Hoja schema (verified by read-only introspection), so hierarchy is read back, not assumed. */
 	parentId?: string; parentIdentifier?: string;
 };
@@ -184,7 +184,7 @@ export class HojaClient {
 	}
 
 	async createIssue(r: Resolved, title: string, description: string, state = "In Progress", options: { parentId?: string; priority?: number } = {}): Promise<IssueRef> {
-		const d = await this.gql<any>(`mutation($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { id identifier } } }`, {
+		const d = await this.gql<any>(`mutation($input: TaskCreateInput!) { taskCreate(input: $input) { success task { id identifier } } }`, {
 			input: {
 				title: title.slice(0, 250), description, teamId: r.teamId, projectId: r.projectId, assigneeId: r.assigneeId, stateId: this.stateId(r, state),
 				// Only send a parent that an existing issue provided; a caller can never guess an id.
@@ -192,16 +192,16 @@ export class HojaClient {
 				...(Number.isInteger(options.priority) && options.priority! >= 0 && options.priority! <= 4 ? { priority: options.priority } : {}),
 			},
 		});
-		if (!d.issueCreate?.success || !d.issueCreate.issue) throw new Error("Hoja issueCreate did not succeed");
-		return d.issueCreate.issue;
+		if (!d.taskCreate?.success || !d.taskCreate.task) throw new Error("Hoja taskCreate did not succeed");
+		return d.taskCreate.task;
 	}
 
 	/** Read-back used after every write; the caller compares the fields it cares about. */
 	async readIssue(issueId: string): Promise<IssueView> {
-		const d = await this.gql<any>(`query($id: String!) { issue(id: $id) { id identifier title description state { name } team { id } project { id } assignee { id }
+		const d = await this.gql<any>(`query($id: String!) { task(id: $id) { id identifier title description state { name } team { id } project { id } assignee { id }
 			parent { id identifier }
 			comments(first: 100) { nodes { body } } } }`, { id: issueId });
-		const i = d.issue;
+		const i = d.task;
 		if (!i) throw new Error(`Hoja issue ${issueId} not found on read-back`);
 		return {
 			id: i.id, identifier: i.identifier, title: i.title ?? "", description: i.description ?? "", state: i.state?.name ?? "",
@@ -213,17 +213,17 @@ export class HojaClient {
 
 	/** Adopt an issue the caller named, server-side and by exact identifier. A reused issue is never written to. */
 	async findIssueByIdentifier(identifier: string): Promise<(IssueRef & { teamId: string }) | undefined> {
-		const d = await this.gql<any>(`query ($first: Int!, $filter: IssueFilter) { issues(first: $first, filter: $filter) { nodes { id identifier team { id } } } }`,
+		const d = await this.gql<any>(`query ($first: Int!, $filter: TaskFilter) { tasks(first: $first, filter: $filter) { nodes { id identifier team { id } } } }`,
 			{ first: 2, filter: { identifier: { eq: identifier } } });
-		const hit = (d.issues?.nodes ?? []).find((n: { identifier?: string }) => n.identifier?.toUpperCase() === identifier.toUpperCase());
+		const hit = (d.tasks?.nodes ?? []).find((n: { identifier?: string }) => n.identifier?.toUpperCase() === identifier.toUpperCase());
 		return hit ? { id: hit.id, identifier: hit.identifier, teamId: hit.team?.id ?? "" } : undefined;
 	}
 
 	/** Reconciliation after a crash: an issue already created for this run carries its marker in the description.
 	 *  Uses the server-side description filter, so the lookup is exact and not limited to a page of recent issues. */
 	async findIssueByMarker(marker: string): Promise<IssueRef | undefined> {
-		const d = await this.gql<any>(`{ issues(first: 50, filter: { description: { contains: ${JSON.stringify(marker)} } }) { nodes { id identifier description } } }`);
-		const hit = (d.issues?.nodes ?? []).find((n: { description?: string }) => n.description?.includes(marker));
+		const d = await this.gql<any>(`{ tasks(first: 50, filter: { description: { contains: ${JSON.stringify(marker)} } }) { nodes { id identifier description } } }`);
+		const hit = (d.tasks?.nodes ?? []).find((n: { description?: string }) => n.description?.includes(marker));
 		return hit ? { id: hit.id, identifier: hit.identifier } : undefined;
 	}
 
@@ -231,8 +231,8 @@ export class HojaClient {
 	 *  `since`, with their bodies so the caller can match the exact description it sent. */
 	async findIssuesByTitle(title: string, projectId: string, since: string): Promise<{ id: string; identifier: string; description: string }[]> {
 		const filter = { title: { eq: title.slice(0, 250) }, project: { id: { eq: projectId } }, createdAt: { gte: since } };
-		const d = await this.gql<any>(`query($filter: IssueFilter) { issues(first: 20, filter: $filter) { nodes { id identifier description } } }`, { filter });
-		return (d.issues?.nodes ?? []).map((n: any) => ({ id: n.id, identifier: n.identifier, description: n.description ?? "" }));
+		const d = await this.gql<any>(`query($filter: TaskFilter) { tasks(first: 20, filter: $filter) { nodes { id identifier description } } }`, { filter });
+		return (d.tasks?.nodes ?? []).map((n: any) => ({ id: n.id, identifier: n.identifier, description: n.description ?? "" }));
 	}
 
 	async comment(issueId: string, body: string): Promise<void> {
@@ -241,8 +241,8 @@ export class HojaClient {
 	}
 
 	private async updateIssue(issueId: string, input: Record<string, unknown>): Promise<void> {
-		const d = await this.gql<any>(`mutation($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success } }`, { id: issueId, input });
-		if (!d.issueUpdate?.success) throw new Error("Hoja issueUpdate did not succeed");
+		const d = await this.gql<any>(`mutation($id: String!, $input: TaskUpdateInput!) { taskUpdate(id: $id, input: $input) { success } }`, { id: issueId, input });
+		if (!d.taskUpdate?.success) throw new Error("Hoja taskUpdate did not succeed");
 	}
 
 	async setState(r: Pick<Resolved, "states" | "teamKey">, issueId: string, state: string): Promise<void> {

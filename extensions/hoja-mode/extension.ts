@@ -134,9 +134,9 @@ function recoveryNote(discovery: ProjectDiscovery, taskIds: string[]): string {
 }
 
 /** Every Hoja read is one of these two constant documents. No caller-supplied GraphQL ever reaches the client:
- *  filters travel as typed variables (IssueFilter), which GraphQL parses as data, never as query text. */
+ *  filters travel as typed variables (TaskFilter), which GraphQL parses as data, never as query text. */
 export const HOJA_QUERIES = {
-	list: `query ($first: Int!, $filter: IssueFilter) { issues(first: $first, filter: $filter) { nodes { identifier title priority createdAt updatedAt state { name } assignee { name } project { name } } } }`,
+	list: `query ($first: Int!, $filter: TaskFilter) { tasks(first: $first, filter: $filter) { nodes { identifier title priority createdAt updatedAt state { name } assignee { name } project { name } } } }`,
 	// One issue by identifier or id. This is the resolver that consults the alias
 	// ledger, so a retired flat identifier (HOJA-8) answers with the issue under
 	// its current recursive identifier. Asking the *list* filter instead meant a
@@ -220,8 +220,8 @@ function integer(raw: unknown, name: string, fallback: number, min: number, max:
 	return value;
 }
 
-/** Builds the server-side IssueFilter. State defaults to open, exactly as the tool always did. */
-export function buildIssueFilter(params: ListQuery = {}): Record<string, unknown> {
+/** Builds the server-side TaskFilter. State defaults to open, exactly as the tool always did. */
+export function buildTaskFilter(params: ListQuery = {}): Record<string, unknown> {
 	const clauses: Record<string, unknown>[] = [];
 	const state = params.state?.trim();
 	const lowered = state?.toLowerCase();
@@ -255,9 +255,9 @@ export function hojaTools(client: Gql) {
 			async execute(_id: string, params: ListQuery = {}) {
 				try {
 					const limit = integer(params.limit, "limit", DEFAULT_LIMIT, 1, MAX_LIMIT);
-					const filter = buildIssueFilter(params);
+					const filter = buildTaskFilter(params);
 					// One sentinel record detects a partial list without depending on pageInfo support.
-					const nodes = (await client.gql<{ issues: { nodes: Issue[] } }>(HOJA_QUERIES.list, { first: limit + 1, filter })).issues.nodes;
+					const nodes = (await client.gql<{ tasks: { nodes: Issue[] } }>(HOJA_QUERIES.list, { first: limit + 1, filter })).tasks.nodes;
 					const issues = nodes.slice(0, limit);
 					const truncated = nodes.length > limit;
 					return text({
