@@ -65,3 +65,18 @@ describe("HojaClient fails closed", () => {
 		expect(HOJA_ENDPOINT_HINT).toContain("HOJA_MCP_URL");
 	});
 });
+
+describe("Hoja comment wire names (ADR-007 P8)", () => {
+	it("sends CommentCreateInput.taskId, never the deprecated issueId alias", async () => {
+		const sent: any[] = [];
+		const fetchImpl = async (_url: string, init: any) => {
+			sent.push(JSON.parse(init.body));
+			return new Response(JSON.stringify({ data: { commentCreate: { success: true } } }), { status: 200, headers: { "content-type": "application/json" } });
+		};
+		const client = new HojaClient({ url: "https://hoja.test/graphql", token: "t", fetch: fetchImpl as any });
+		await client.comment("task-1", "hello");
+		expect(sent).toHaveLength(1);
+		expect(sent[0].variables.input).toEqual({ taskId: "task-1", body: "hello" });
+		expect(JSON.stringify(sent[0])).not.toContain("issueId");
+	});
+});
