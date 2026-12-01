@@ -10,7 +10,7 @@ import { refreshDaemon } from "../../.pi/lib/claw/lifecycle.ts";
 import { deliveredInboxIds, pumpInbox } from "../../.pi/lib/claw/inbox.ts";
 import { liveBlocks, nameClawTab, ownPaneBlock, ternExec, CLAW_TAB, type TernExec } from "../../.pi/lib/claw/launcher.ts";
 import { checkPrereqs, describeInstall, installCommands, installPrereqs, missingPrereqsMessage, type InstallOutcome, type PrereqDeps, type PrereqReport, type ToolState } from "../../.pi/lib/claw/prereqs.ts";
-import { WORKER_BLOCKED_TOOLS, askFromCompleted, askFromStarted, recordAsk, recordFinish, recordGoal, recordResumed, recordSettled, recordStarted, validateFinish, workerIdentity } from "../../.pi/lib/claw/child.ts";
+import { WORKER_BLOCKED_TOOLS, askFromCompleted, askFromStarted, batchToolCallIds, finishBatchRefusal, recordAsk, recordFinish, recordGoal, recordResumed, recordSettled, recordStarted, validateFinish, workerIdentity } from "../../.pi/lib/claw/child.ts";
 import { clearGoal, establishGoal, goalHostForSession, type GoalHost } from "../../.pi/lib/tools/swarm-goal.ts";
 import { onAgentSettled } from "../../.pi/lib/runtime/agent-settled.ts";
 import { createSessionWakeup } from "../../.pi/lib/runtime/session-wakeup.ts";
@@ -29,10 +29,12 @@ type ClawModeEntry = { on: boolean; savedTools?: string[] };
 export const PI_ASK_STARTED_EVENT = "@eko24ive/pi-ask:started";
 export const PI_ASK_COMPLETED_EVENT = "@eko24ive/pi-ask:completed";
 
-/** Model-facing schema of the single Agent tool while Claw is on. The legacy schema is restored when it goes off. */
-export const CLAW_AGENT_PARAMETERS = { type: "object", required: ["task", "project"], additionalProperties: false, properties: {
-	task: { type: "string", description: "The work for the worker. Self-contained: the worker sees only this and its Hoja issue." },
-	project: { type: "string", description: "Exact Hoja project name; it decides the team." },
+/** Model-facing schema of the single Agent tool while Claw is on. The legacy schema is restored when it goes off.
+ *  `project` is optional on purpose: without it the worker still gets its own run, tab, task file and `claw_finish`,
+ *  and only the Hoja issue is skipped. Requiring it here would keep Claw unusable on a machine without a board. */
+export const CLAW_AGENT_PARAMETERS = { type: "object", required: ["task"], additionalProperties: false, properties: {
+	task: { type: "string", description: "The work for the worker. Self-contained: the worker sees only this and its task file." },
+	project: { type: "string", description: "Exact Hoja project name; it decides the team. Omit to run without a Hoja issue: the run's record is the Claw store." },
 	assignee: { type: "string", description: "'me' (default), an exact email, or a name in the project's team." },
 	label: { type: "string", description: "Tab name; defaults to a short form of the task." },
 	provider: { type: "string", description: "Pi provider for this worker, for example anthropic. Needs model. Default: pi's configured provider." },
@@ -41,7 +43,7 @@ export const CLAW_AGENT_PARAMETERS = { type: "object", required: ["task", "proje
 	keepOpen: { type: "boolean", description: "Keep the worker tab open when the run ends, so the human can keep working in it. Default false (closed on a terminal state); release later with claw_close." },
 	upgrade: { type: "boolean", description: "Launch the worker with the /upgrade prompt (deepen the task, then run it). Default true; pass false for a plain launch." },
 } } as const;
-export const CLAW_AGENT_DESCRIPTION = "Start a visible worker tab that runs pi on the task, with a Hoja issue in the project's team. This is the only way to delegate work while Claw is on. Completion is reported to you by the inbox after the worker calls claw_finish. Pass keepOpen for a long task whose conversation a human will keep using: the tab then survives the run's end, and claw_resume brings any finished run back on its own session.";
+export const CLAW_AGENT_DESCRIPTION = "Start a visible worker tab that runs pi on the task, with a Hoja issue in the project's team when you pass project (omit it to run locally, with the Claw store as the record). This is the only way to delegate work while Claw is on. Completion is reported to you by the inbox after the worker calls claw_finish. Pass keepOpen for a long task whose conversation a human will keep using: the tab then survives the run's end, and claw_resume brings any finished run back on its own session.";
 
 /** Replaces the Agent tool's advertised description and schema in a provider payload (OpenAI or Anthropic shape). */
 export function overlayClawAgent<T extends { tools?: unknown }>(payload: T): T | undefined {
@@ -124,14 +126,28 @@ export function registerWorker(pi: any, identity: { runId: string; clawDir: stri
 		const ask = askFromCompleted(event);
 		if (ask) recordAsk(store, identity.runId, ask);
 	});
-	pi.on?.("tool_call", (event: any) => {
-		if (!WORKER_BLOCKED_TOOLS.includes(event?.toolName)) return undefined;
-		return { block: true, reason: `${event.toolName} is blocked for a Claw worker (depth 1). Finish the task yourself and call claw_finish.` };
+	// One preflight for the worker's tool surface: the depth-1 gate, then the ending call's own rule.
+	pi.on?.("tool_call", (event: any, ctx: any) => {
+		if (WORKER_BLOCKED_TOOLS.includes(event?.toolName)) {
+			return { block: true, reason: `${event.toolName} is blocked for a Claw worker (depth 1). Finish the task yourself and call claw_finish.` };
+		}
+		if (event?.toolName !== "claw_finish") return undefined;
+		// The worker's ENDING call is never batched. Pi's default parallel mode executes sibling calls from one assistant
+		// message concurrently, so a report issued alongside another call races the work it describes (and this tab can
+		// be closed on the report). The tool also declares executionMode "sequential", so a batch that reaches the
+		// runtime is serialized; this refuses a batched finish outright and records nothing.
+		let branch: unknown;
+		try { branch = ctx?.sessionManager?.getBranch?.(); } catch { branch = undefined; }
+		const refusal = finishBatchRefusal(event, batchToolCallIds(branch));
+		return refusal ? { block: true, reason: refusal } : undefined;
 	});
 	pi.registerTool({
 		name: "claw_finish",
 		label: "Claw finish",
-		description: "Report this worker's outcome exactly once. outcome: completed (verified, needs evidence), failed, or needs_user (only when a decision could not be asked in your own tab: call ask_user_question first, and report needs_user if the modal was unavailable or cancelled). Summary says what was done and what remains; evidence lists commands run, files changed, outputs checked.",
+		// The ending call must be alone in its turn: Pi runs sibling calls from one message concurrently, and a batched
+		// finish is refused (see the tool_call guard above), so asking for it explicitly avoids a wasted turn.
+		executionMode: "sequential",
+		description: "Report this worker's outcome exactly once, ALONE: call it as the only tool call in its turn, never in the same message as another tool. A batched call is refused and nothing is recorded. outcome: completed (verified, needs evidence), failed, or needs_user (only when a decision could not be asked in your own tab: call ask_user_question first, and report needs_user if the modal was unavailable or cancelled). Summary says what was done and what remains; evidence lists commands run, files changed, outputs checked.",
 		parameters: {
 			type: "object", required: ["outcome", "summary"], additionalProperties: false,
 			properties: {
@@ -283,6 +299,8 @@ export function registerOrchestrator(pi: any, options: OrchestratorOptions = {})
 		if (typeof v !== "string" || !v.trim()) throw new Error(`${name} is required`);
 		return v;
 	};
+	/** Optional string: absent or blank is `undefined`, never "" — an empty project would name no board and no team. */
+	const optStr = (v: unknown, name: string): string | undefined => (v === undefined || v === null || (typeof v === "string" && !v.trim()) ? undefined : str(v, name));
 
 	// Claw routing for this session: one Agent tool (routed), alternate spawners hidden and refused. The tool set
 	// captured at activation is restored on off and on session shutdown; the store control is not touched there.
@@ -293,7 +311,7 @@ export function registerOrchestrator(pi: any, options: OrchestratorOptions = {})
 		setClawMode(true, saved ?? current);
 		const available: string[] = (pi.getAllTools?.() ?? []).map((tool: any) => tool.name);
 		pi.setActiveTools?.(clawRoutedTools(current, available));
-		setClawAgentRoute(async (input: any) => call({ kind: "spawn", input: { task: str(input?.task, "task"), project: str(input?.project, "project"), assignee: input?.assignee, label: input?.label, cwd: input?.cwd, provider: input?.provider, model: input?.model, keepOpen: input?.keepOpen === true, ...(input?.upgrade === false ? { upgrade: false } : {}) } }));
+		setClawAgentRoute(async (input: any) => call({ kind: "spawn", input: { task: str(input?.task, "task"), ...(optStr(input?.project, "project") ? { project: optStr(input?.project, "project") } : {}), assignee: input?.assignee, label: input?.label, cwd: input?.cwd, provider: input?.provider, model: input?.model, keepOpen: input?.keepOpen === true, ...(input?.upgrade === false ? { upgrade: false } : {}) } }));
 	};
 	const deactivate = () => {
 		if (!clawModeOn()) return;
@@ -306,7 +324,7 @@ export function registerOrchestrator(pi: any, options: OrchestratorOptions = {})
 	const hideWhileOff = () => { if (!clawModeOn()) pi.setActiveTools?.(withoutOrchestratorTools(pi.getActiveTools?.() ?? [])); };
 	pi.on?.("tool_call", (event: any) => {
 		if (!clawModeOn() || !CLAW_EXCLUDED_TOOLS.includes(event?.toolName)) return undefined;
-		return { block: true, reason: `${event.toolName} is disabled while Claw is on. Use Agent: it starts a Claw worker with a Hoja issue.` };
+			return { block: true, reason: `${event.toolName} is disabled while Claw is on. Use Agent: it starts a Claw worker with its own run and tab.` };
 	});
 	pi.on?.("before_provider_request", (event: any) => (clawModeOn() ? overlayClawAgent(event.payload) : undefined));
 
@@ -314,22 +332,23 @@ export function registerOrchestrator(pi: any, options: OrchestratorOptions = {})
 		{
 			name: "claw_spawn",
 			label: "Claw spawn",
-			description: "Start a visible worker tab that runs pi on a task. Creates a Hoja issue in the project's team, assigned to the assignee (default: you). Completion is only reported through the worker's claw_finish. Returns state: done (run id and Hoja identifier), not_started (nothing started; safe to retry), or pending (may still start: do not submit again; read claw_read on runId or claw_list).",
-			parameters: { type: "object", required: ["task", "project"], additionalProperties: false, properties: {
-				task: { type: "string" }, project: { type: "string", description: "Exact Hoja project name; it decides the team." },
+			description: "Start a visible worker tab that runs pi on a task. With a project, it also creates a Hoja issue in that project's team, assigned to the assignee (default: you); without one, the run is local and the Claw store is its record. Completion is only reported through the worker's claw_finish. Returns state: done (run id and identifier when there is an issue), not_started (nothing started; safe to retry), or pending (may still start: do not submit again; read claw_read on runId or claw_list).",
+			parameters: { type: "object", required: ["task"], additionalProperties: false, properties: {
+				task: { type: "string" }, project: { type: "string", description: "Exact Hoja project name; it decides the team. Omit to run without an issue: the run, its events and its finish live in the Claw store only." },
 				assignee: { type: "string", description: "'me' (default), an exact email, or a name in the project's team." },
 				label: { type: "string", description: "Tab name; defaults to a short form of the task." }, cwd: { type: "string" },
 				provider: { type: "string", description: "Pi provider for this worker, for example anthropic. Needs model. Default: pi's configured provider." },
 				model: { type: "string", description: "Pi model for this worker, for example claude-opus-5-5 or provider/id. Default: pi's configured model." },
 				keepOpen: { type: "boolean", description: "Keep the worker tab open after the run ends, so the human can keep working in it. Default false; release it with claw_close." },
 				upgrade: { type: "boolean", description: "Launch the worker with the /upgrade prompt (deepen the task, then run it). Default true; pass false for a plain launch." },
+				parent: { type: "string", description: "Hoja identifier of an existing issue (for example HOJA-97). The worker's issue is created as a sub-issue of it, in the same team. Refused before anything is created if it does not exist or is in another team." },
 			} },
-			execute: async (_id: string, p: any) => text(await call({ kind: "spawn", input: { task: str(p.task, "task"), project: str(p.project, "project"), assignee: p.assignee, label: p.label, cwd: p.cwd, provider: p.provider, model: p.model, keepOpen: p.keepOpen === true, ...(p.upgrade === false ? { upgrade: false } : {}) } })),
+			execute: async (_id: string, p: any) => text(await call({ kind: "spawn", input: { task: str(p.task, "task"), ...(optStr(p.project, "project") ? { project: optStr(p.project, "project") } : {}), assignee: p.assignee, label: p.label, cwd: p.cwd, provider: p.provider, model: p.model, keepOpen: p.keepOpen === true, ...(p.upgrade === false ? { upgrade: false } : {}), ...(p.parent ? { parent: str(p.parent, "parent") } : {}) } })),
 		},
 		{
 			name: "claw_list",
 			label: "Claw list",
-			description: "List Claw runs and triggers with status, Hoja identifiers, and daemon state. Read-only.",
+			description: "List Claw runs and triggers with status, issue identifiers (absent for local runs), and daemon state. Read-only.",
 			parameters: { type: "object", additionalProperties: false, properties: {} },
 			execute: async () => {
 				// The rows and claw_resume's accept/refuse decision must come from the SAME liveness verdict, so the listing
@@ -393,7 +412,7 @@ export function registerOrchestrator(pi: any, options: OrchestratorOptions = {})
 		{
 			name: "claw_trigger",
 			label: "Claw trigger",
-			description: "Manage durable triggers that keep firing after this session closes. op add: when = {kind:cron,cron} | {kind:at,at:ISO} | {kind:on_exit,run_id,on?:[status]}; action = {kind:spawn,task,project,assignee?,label?,cwd?} | {kind:notify,message}. op list reads; op remove deletes by id. Triggers do not fire while /claw is off.",
+			description: "Manage durable triggers that keep firing after this session closes. op add: when = {kind:cron,cron} | {kind:at,at:ISO} | {kind:on_exit,run_id,on?:[status]}; action = {kind:spawn,task,project?,assignee?,label?,cwd?} | {kind:notify,message}. A spawn action without project fires local runs. op list reads; op remove deletes by id. Triggers do not fire while /claw is off.",
 			parameters: { type: "object", required: ["op"], additionalProperties: false, properties: {
 				op: { type: "string", enum: ["add", "list", "remove"] }, id: { type: "string" },
 				when: { type: "object" }, action: { type: "object" }, once: { type: "boolean" },
@@ -408,7 +427,7 @@ export function registerOrchestrator(pi: any, options: OrchestratorOptions = {})
 					: (() => { throw new Error("when.kind must be cron, at or on_exit"); })();
 				const a = p.action ?? {};
 				const action = a.kind === "notify" ? { kind: "notify" as const, message: str(a.message, "action.message") }
-					: a.kind === "spawn" ? { kind: "spawn" as const, task: str(a.task, "action.task"), project: str(a.project, "action.project"), assignee: a.assignee, label: a.label, cwd: a.cwd }
+					: a.kind === "spawn" ? { kind: "spawn" as const, task: str(a.task, "action.task"), ...(optStr(a.project, "action.project") ? { project: optStr(a.project, "action.project") } : {}), assignee: a.assignee, label: a.label, cwd: a.cwd }
 					: (() => { throw new Error("action.kind must be spawn or notify"); })();
 				return text(await call({ kind: "trigger_add", when, action, once: p.once ?? (when.kind !== "cron") }));
 			},

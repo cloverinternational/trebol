@@ -25,7 +25,7 @@ vi.mock("node:fs", async (importOriginal) => {
 	};
 });
 
-const { watchRepo } = await import("../../lib/tern/startup-card.ts");
+const { ignoredTopLevel, watchRepo } = await import("../../lib/tern/startup-card.ts");
 
 let root: string;
 
@@ -79,5 +79,23 @@ describe("startup card watcher", () => {
 		vi.advanceTimersByTime(500);
 		expect(onChange).not.toHaveBeenCalled();
 		dispose();
+	});
+});
+
+describe("ignored trees", () => {
+	it("leaves the top-level folders git ignores out of the recursive watch", async () => {
+		const { execFileSync } = await import("node:child_process");
+		for (const dir of ["build", "cache", "tests"]) mkdirSync(join(root, dir));
+		rmSync(join(root, ".git"), { recursive: true, force: true });
+		execFileSync("git", ["init", "-q"], { cwd: root });
+		writeFileSync(join(root, ".gitignore"), "build/\ncache\n");
+		const ignored = await ignoredTopLevel(root);
+		expect([...ignored].sort()).toEqual(["build", "cache"]);
+		watchRepo(root, undefined, () => {}, ignored);
+		expect(watched.filter((w) => w.recursive).map((w) => w.target.slice(root.length + 1)).sort()).toEqual(["src", "tests"]);
+	});
+
+	it("ignores nothing outside a repository", async () => {
+		expect([...(await ignoredTopLevel(root))]).toEqual([]);
 	});
 });

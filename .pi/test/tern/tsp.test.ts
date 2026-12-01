@@ -133,7 +133,7 @@ describe("TernInlineSurface", () => {
 		surface.open("pi");
 		surface.render([{ id: "a", k: "md", p: { text: "one" } }]);
 		surface.render([{ id: "a", k: "md", p: { text: "two" } }]);
-		expect(writes[0]).toBe(`${ESC}_tsp;o;{"id":"pi1","mode":"inline","title":"pi"}${ST}`);
+		expect(writes[0]).toBe(`${ESC}_tsp;o;{"id":"pi1","mode":"inline","role":"omp.session","title":"pi"}${ST}`);
 		const sent = frames(writes);
 		expect(sent).toHaveLength(2);
 		expect(sent[0].ops.slice(0, 2).map((o: unknown[]) => o[1])).toEqual(["main", "dock"]);
@@ -256,8 +256,8 @@ describe("projectTranscript", () => {
 			{ id: "2", role: "assistant", text: "hello **there**" },
 		]);
 		expect(nodes).toEqual([
-			{ id: "msg-1", k: "card", p: { role: "pi.user", tone: "user" }, c: [{ id: "msg-1.body", k: "md", p: { text: "hi" } }] },
-			{ id: "msg-2", k: "col", p: { role: "pi.assistant" }, c: [{ id: "msg-2.body", k: "md", p: { text: "hello **there**", stream: false } }] },
+			{ id: "msg-1", k: "card", p: { role: "omp.user", tone: "user" }, c: [{ id: "msg-1.body", k: "md", p: { text: "hi" } }] },
+			{ id: "msg-2", k: "col", p: { role: "omp.assistant" }, c: [{ id: "msg-2.body", k: "md", p: { text: "hello **there**", stream: false } }] },
 		]);
 		expect(new Set(nodes.map((n) => n.id)).size).toBe(nodes.length);
 	});

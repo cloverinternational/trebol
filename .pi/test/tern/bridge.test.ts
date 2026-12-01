@@ -72,7 +72,39 @@ describe("TranscriptProjector", () => {
 		p.apply({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Hello" }] } });
 		expect(p.items).toHaveLength(1);
 		expect(p.items[0]).toMatchObject({ role: "assistant", text: "Hello" });
-		expect(p.nodes()[0]).toEqual({ id: `msg-${p.items[0].id}`, k: "col", p: { role: "pi.assistant" }, c: [{ id: `msg-${p.items[0].id}.body`, k: "md", p: { text: "Hello", stream: false } }] });
+		expect(p.nodes()[0]).toEqual({ id: `msg-${p.items[0].id}`, k: "col", p: { role: "omp.assistant" }, c: [{ id: `msg-${p.items[0].id}.body`, k: "md", p: { text: "Hello", stream: false } }] });
+	});
+
+	it("streams reasoning into a folded native thought, live while it streams and timed once the answer starts", () => {
+		const p = new TranscriptProjector();
+		p.apply({ type: "message_start", message: { role: "assistant", content: [] } });
+		p.apply({ type: "message_update", message: {}, assistantMessageEvent: { type: "thinking_start" } });
+		expect(p.apply({ type: "message_update", message: {}, assistantMessageEvent: { type: "thinking_delta", delta: "Check the cache" } })).toBe(true);
+		// A reply that is only reasoning so far still shows: the thought alone, live, with omp's Spindle head.
+		const [live] = p.nodes();
+		expect(live).toMatchObject({ k: "col", p: { role: "omp.assistant" } });
+		const thought = live.c![0]!;
+		expect(live.c).toHaveLength(1);
+		expect(thought).toMatchObject({ k: "section", p: { role: "omp.thinking.live", chatPart: "thought", live: true, collapsible: true, collapsed: true } });
+		expect(thought.c![0]!.c![0]).toMatchObject({ k: "spinner", p: { style: "starburst" } });
+		expect(thought.c![1]).toMatchObject({ k: "md", p: { text: "Check the cache", stream: true } });
+		// The first answer token ends the thought; the final message is authoritative for both parts.
+		p.apply({ type: "message_update", message: {}, assistantMessageEvent: { type: "text_delta", delta: "Done" } });
+		p.apply({ type: "message_end", message: { role: "assistant", content: [{ type: "thinking", thinking: "Check the cache" }, { type: "text", text: "Done" }] } });
+		const [settled] = p.nodes();
+		expect(settled.c!.map((n) => n.k)).toEqual(["section", "md"]);
+		expect(settled.c![0]!.p).toMatchObject({ role: "omp.thinking", chatPart: "thought", collapsed: true });
+		expect(settled.c![0]!.p).not.toHaveProperty("live");
+		expect(settled.c![0]!.c![0]!.p?.spans).toEqual([{ t: "Thought for 1s", s: "muted" }]);
+	});
+
+	it("skips redacted reasoning and points a reply's shell Run at the session folder", () => {
+		const p = new TranscriptProjector();
+		p.apply({ type: "message_start", message: { role: "assistant", content: [] } });
+		p.apply({ type: "message_end", message: { role: "assistant", content: [{ type: "thinking", thinking: "", redacted: true, thinkingSignature: "x" }, { type: "text", text: "```sh\nls\n```" }] } });
+		const [reply] = p.nodes(false, { cwd: "/work/repo" });
+		expect(reply.c!.map((n) => n.k)).toEqual(["md"]);
+		expect(reply.c![0]!.p).toMatchObject({ cwd: "/work/repo" });
 	});
 
 	it("tracks tool execution start and end by toolCallId", () => {

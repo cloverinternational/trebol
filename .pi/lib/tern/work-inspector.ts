@@ -49,7 +49,7 @@ export function workInspectorNodes(id: string, steps: readonly InspectableStep[]
 				node("work-inspector-output", "scroll", { max: { h: "24lines" } }, [node("work-inspector-code", "code", { text: clipped ? output.slice(0, limit / 2) + "\n\n… middle omitted …\n\n" + output.slice(-limit / 2) : output, wrap: true })]),
 				...(clipped ? [node("work-inspector-truncated", "text", { text: `Showing first/last ${limit / 2} characters of ${output.length}. Return to the original step or its output-file reference for more.`, tone: "warning" })] : []),
 				button("work-inspector-reveal", "Reveal original step", `work.reveal=${step.id}`),
-			] : [node("work-inspector-empty", "empty", { title: "No matching steps", description: "Change the filter or search. New work appears as runtime events arrive." })]),
+			] : [node("work-inspector-empty", "empty", { title: "No matching steps", text: "Change the filter or search. New work appears as runtime events arrive." })]),
 		]),
 		node("work-inspector-footer", "text", { text: "Esc Close · ↑↓ Select · Tab Filter · Read-only inspection; no work is retried", tone: "muted" }),
 	])];

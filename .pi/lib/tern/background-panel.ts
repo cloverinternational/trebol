@@ -65,7 +65,7 @@ export class BackgroundPanel {
 		if (item && !live(item)) this.stopping.delete(item.id);
 		const snapshot = item ? this.capture(item) : undefined;
 		const body: TspNode[] = [];
-		if (!item) body.push(n("bg-output-gone", "empty", { title: this.selected ? "This work is no longer tracked" : "No background work", description: "Select another item. Completed work follows the runtime's existing retention policy." }));
+		if (!item) body.push(n("bg-output-gone", "empty", { title: this.selected ? "This work is no longer tracked" : "No background work", text: "Select another item. Completed work follows the runtime's existing retention policy." }));
 		else {
 			body.push(n("bg-output-detail", "text", { text: label(item.detail), tone: "muted" }));
 			body.push(n("bg-facts", "stats", { items: [{ label: "State", value: item.status }, { label: "Kind", value: item.kind === "bash" ? "Command" : "Agent" }, ...(item.tokens !== undefined ? [{ label: "Tokens reported", value: String(item.tokens) }] : [])] }));
@@ -100,7 +100,7 @@ export class BackgroundPanel {
 }
 
 function outputNodes(id: string, output: string, raw: boolean): TspNode[] {
-	if (!output) return [n(id, "empty", { title: "No output captured yet", description: "Output appears as the runtime publishes it." })];
+	if (!output) return [n(id, "empty", { title: "No output captured yet", text: "Output appears as the runtime publishes it." })];
 	const parsed = formatBackgroundOutput(output);
 	return [
 		...(parsed.note ? [n(`${id}-note`, "text", { text: parsed.note, tone: "warning" })] : []),

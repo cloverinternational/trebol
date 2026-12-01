@@ -6,7 +6,9 @@ import { readProcessIdentity } from "./process.ts";
 
 /** Tools a worker may never call: it is a depth-1 worker and must not create workers, schedules or triggers. */
 export const WORKER_BLOCKED_TOOLS: readonly string[] = [
-	"Agent", "AgentControl", "Subagent", "Delegate", "DelegateOutput", "BackgroundTask", "SubagentOutput", "TaskOutput",
+	// Subagent runs inside the worker's own session, so a worker may fan out in-process. Agent is blocked because
+	// while Claw is on it routes to claw_spawn (a second worker); the others are background spawners.
+	"Agent", "AgentControl", "Delegate", "DelegateOutput", "BackgroundTask", "TaskOutput",
 	"claw_spawn", "claw_send", "claw_cancel", "claw_trigger", "claw_list", "claw_read",
 	// A worker must not relaunch, close or un-keep runs: those are the orchestrator's decisions about other runs' tabs.
 	"claw_resume", "claw_close", "claw_set_keep",
@@ -96,6 +98,48 @@ export function validateFinish(input: { outcome?: unknown; summary?: unknown; ev
 	const evidence = Array.isArray(input.evidence) ? input.evidence.map((e) => String(e).trim()).filter(Boolean).slice(0, 50) : [];
 	if (outcome === "completed" && evidence.length === 0) throw new Error("completed requires evidence: list the commands run, files changed or outputs checked");
 	return { outcome, summary: summary.slice(0, 4000), evidence: evidence.map((e) => e.slice(0, 1000)) };
+}
+
+/** The tool-call ids of the last assistant message in a session branch: exactly the batch Pi would run for one message.
+ *  Pi persists that message on `message_end`, before any `tool_call` preflight, so a handler reading the branch sees the
+ *  whole batch — siblings before and after the call in source order. `[]` means the call could not be attributed to a
+ *  model turn (see finishBatchRefusal). */
+export function batchToolCallIds(branch: unknown): string[] {
+	const entries = Array.isArray(branch) ? branch : [];
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i] as { type?: string; message?: { role?: string; content?: unknown } } | undefined;
+		const message = entry?.type === "message" ? entry.message : undefined;
+		if (message?.role !== "assistant") continue;
+		const content = Array.isArray(message.content) ? message.content : [];
+		return content.flatMap((part) => {
+			const block = part as { type?: string; id?: unknown };
+			return block?.type === "toolCall" && typeof block.id === "string" ? [block.id] : [];
+		});
+	}
+	return [];
+}
+
+/** Why the worker's ENDING call must not run, or undefined when it is provably alone in its turn.
+ *
+ *  Pi executes sibling tool calls from one assistant message CONCURRENTLY in its default parallel mode, so a report
+ *  issued in a batch races the work it describes: the finish writes the run's outcome while another tool is still
+ *  running, and the supervisor may close this tab in the middle of it. Batching is therefore refused rather than
+ *  serialized — a serialized batch would still let the report describe work whose result the worker never read. The
+ *  refusal records nothing, and the reason tells the model to re-issue the finish by itself in the next turn.
+ *
+ *  Fails closed: a call whose batch cannot be established (`[]` — an unattributable, not an empty, transcript) is
+ *  refused too, because "never batched" cannot be proven otherwise. */
+export function finishBatchRefusal(event: { toolCallId?: string; parentToolCallId?: string }, batch: readonly string[]): string | undefined {
+	if (event.parentToolCallId) {
+		return "claw_finish was not run: it must be called by you directly, never from inside another tool (codemode or executeTool). Call claw_finish by itself, as the only tool call in its turn.";
+	}
+	if (batch.length === 0) {
+		return "claw_finish was not run: could not confirm that it is the only tool call in its turn, and the ending call is never batched. Nothing was recorded. Call claw_finish by itself, as the only tool call in its turn.";
+	}
+	const siblings = batch.filter((id) => id && id !== event.toolCallId);
+	if (siblings.length === 0) return undefined;
+	const others = siblings.length === 1 ? "another tool call" : `${siblings.length} other tool calls`;
+	return `claw_finish was not run: it shared its assistant message with ${others}, and the ending call is never batched — a report from a batch races the work it describes. Nothing was recorded. If those calls were still needed, read their results, then call claw_finish ALONE as the only tool call in your next turn.`;
 }
 
 export function recordFinish(store: ClawStore, runId: string, finish: Omit<Finish, "at">): void {

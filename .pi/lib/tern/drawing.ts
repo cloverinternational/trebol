@@ -173,7 +173,7 @@ function drawingRoots(deps: DrawingDeps, state: any): string[] {
 	return [...new Set(roots)];
 }
 
-interface PaneShot {
+export interface PaneShot {
 	/** File name the shot was taken under, reused when a crop is written to artifacts. */
 	name: string;
 	bytes: Buffer;
@@ -204,7 +204,7 @@ async function captureFromDocument(deps: DrawingDeps, canvas: CanvasBlock, attem
  * reports. With `focus` it first brings the canvas forward so the dump's `.on` box is the right one;
  * without it the shot is passive, for the live preview that must never steal the user's focus.
  */
-async function shootCanvasPane(deps: DrawingDeps, canvas: CanvasBlock, opts: { focus: boolean; roots: readonly string[] }): Promise<PaneShot> {
+export async function shootCanvasPane(deps: DrawingDeps, canvas: CanvasBlock, opts: { focus: boolean; roots: readonly string[] }): Promise<PaneShot> {
 	if (opts.focus) await deps.focus(canvas.id);
 	const name = `pi-drawing-${(deps.now ?? Date.now)().toString(36)}`;
 	const shot = await deps.ctl(["shot", name]);

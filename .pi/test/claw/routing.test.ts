@@ -67,7 +67,7 @@ describe("claw routing mode", () => {
 	it("overlays the Agent schema in OpenAI and Anthropic payload shapes, leaving other tools alone", () => {
 		const openai = { tools: [{ type: "function", function: { name: "Agent", description: "old", parameters: { type: "object" } } }, { type: "function", function: { name: "read", parameters: {} } }] };
 		const out: any = overlayClawAgent(openai);
-		expect(out.tools[0].function.parameters.required).toEqual(["task", "project"]);
+		expect(out.tools[0].function.parameters.required).toEqual(["task"]);
 		expect(out.tools[0].function.parameters.properties.project).toBeDefined();
 		expect(out.tools[1]).toBe(openai.tools[1]);
 		const anth: any = overlayClawAgent({ tools: [{ name: "Agent", description: "old", input_schema: {} }] });

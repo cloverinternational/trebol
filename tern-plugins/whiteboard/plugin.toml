@@ -1,0 +1,7 @@
+schema = 1
+id = "trebol-whiteboard"
+name = "Trebol whiteboard bridge"
+version = "0.1.0"
+description = "Lets a Pi agent in a Tern pane read, edit and open whiteboards (canvas blocks) through cx.whiteboard, the API Carly's canvas tools use."
+icon = "extension"
+window = "window.luau"

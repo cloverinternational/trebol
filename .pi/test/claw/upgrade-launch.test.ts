@@ -8,8 +8,9 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildUpgradePrompt, UPGRADE_TEMPLATE } from "../../lib/claw/upgrade-prompt.ts";
 import { registerUpgradePrompt } from "../../../extensions/upgrade-prompt/extension.ts";
-import { continueRun, launchPrompt, startRun, type ClawHoja, type LaunchDeps } from "../../lib/claw/spawn.ts";
+import { continueRun, launchPrompt, startRun, taskInstruction, type ClawHoja, type LaunchDeps } from "../../lib/claw/spawn.ts";
 import { ClawStore, type Run } from "../../lib/claw/store.ts";
+import { readArtifact } from "../../lib/tools/swarm-read-image.ts";
 
 const TEAM = { teamId: "t", teamKey: "TREBOL", projectId: "p", project: "Hoja", assigneeId: "u", assignee: "Luis", states: { "in progress": "s-ip" } };
 
@@ -79,7 +80,7 @@ describe("claw worker launch with the /upgrade prompt", () => {
 
 	it("the first user turn is byte-identical to what /upgrade <instruction> sends", async () => {
 		const { run, argv } = await launch();
-		const instruction = `Read and execute your Claw task file in full: ${store.taskPath(run.id)}`;
+		const instruction = taskInstruction(store.taskPath(run.id));
 		const expected = buildUpgradePrompt(instruction)!;
 		expect(argv.at(-1)).toBe(expected);
 		// Exactly what a user typing `/upgrade <instruction>` sends: drive the real command handler.
@@ -108,6 +109,27 @@ describe("claw worker launch with the /upgrade prompt", () => {
 	it("upgrade:false is recorded on the run and launches the plain instruction", async () => {
 		const { run, argv } = await launch({ upgrade: false });
 		expect(store.getRun(run.id)!.upgrade).toBe(false);
-		expect(argv.at(-1)).toBe(`Read and execute your Claw task file in full: ${store.taskPath(run.id)}`);
+		expect(argv.at(-1)).toBe(taskInstruction(store.taskPath(run.id)));
+	});
+
+	/** The launch instruction must name a reader that can actually read a Markdown task file. `Read` in this harness is
+	 *  the artifact viewer, which answers a `.md` path with an ERROR (the defect this case pins), so the instruction names
+	 *  the shell — and this case runs that exact command against the real task file instead of trusting the wording. */
+	it("the launch instruction opens the task file with a mechanism that can read it", async () => {
+		const { run } = await launch();
+		const taskPath = store.taskPath(run.id);
+		const instruction = taskInstruction(taskPath);
+		expect(instruction).not.toMatch(/\bRead and execute\b/);
+		expect(instruction).toContain(taskPath);
+		expect(instruction).toMatch(/shell/);
+		// Why the old wording failed: the tool named `Read` refuses a Markdown file and points at the shell instead.
+		const viewed = await readArtifact(taskPath, dir);
+		expect(String(viewed[0]?.type === "text" ? viewed[0].text : "")).toMatch(/^ERROR: Read handles images/);
+		// The mechanism the instruction names works on the real file, in a real shell.
+		const read = spawnSync("/bin/bash", ["-c", `sed -n '1,400p' ${taskPath}`], { encoding: "utf8" });
+		expect(read.status).toBe(0);
+		expect(read.stdout).toContain("# Claw worker");
+		expect(read.stdout).toContain("## Task");
+		expect(read.stdout).toContain("## Finish (required)");
 	});
 });

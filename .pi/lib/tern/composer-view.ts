@@ -39,8 +39,6 @@ export interface ComposerFacts {
 	sendable?: boolean;
 	ghost?: string;
 	busy: boolean;
-	/** Wall time of the running turn, drawn as a terminal-clocked timer beside Stop. */
-	turnAgeMs?: number;
 	queuedFollowUp?: number;
 	context?: ContextFacts;
 	model?: string;
@@ -261,10 +259,6 @@ export function composerNodes(f: ComposerFacts, above: TspNode[] = []): TspNode[
 	// line and never pushes Stop or the cost around.
 	const work = f.work && !f.compact ? workChip(f.work) : undefined;
 	const usage = f.cost !== undefined && f.cost > 0 ? `$${f.cost.toFixed(2)}` : "";
-	// The turn's own clock while it runs: Tern counts it, so an idle or busy bar costs the same frames.
-	const turn: TspNode | undefined = f.busy && f.turnAgeMs !== undefined
-		? { id: "composer-turn", k: "elapsed", p: { role: "omp.composer.turn", age: Math.max(0, Math.round(f.turnAgeMs)), format: "short", title: "This turn’s wall time" } }
-		: undefined;
 	const submit: TspNode = f.busy
 		? { id: "stop", k: "text", p: { role: "omp.composer.stop", text: `Stop${f.queuedFollowUp ? ` · ${f.queuedFollowUp} queued` : ""}`, tone: "error", title: `Stop  esc · Alt+Enter queues follow-up${f.queuedFollowUp ? ` · ${f.queuedFollowUp} queued` : ""}`, actions: { click: "interrupt" } } }
 		// A phone has no Enter keycap to aim at. The same action becomes a labelled touch target; the
@@ -293,7 +287,6 @@ export function composerNodes(f: ComposerFacts, above: TspNode[] = []): TspNode[
 			...(model ? [model] : []),
 			...(effort ? [effort] : []),
 			{ id: "extras", k: "status", p: { role: "omp.composer.extras", transparent: true, grow: 1 }, c: [...(git ? [git] : []), ...(work ? [work] : [])] },
-			...(turn ? [turn] : []),
 			...(!f.compact ? [{ id: "usage", k: "text", p: { role: "omp.composer.usage", text: usage, wrap: "none", ...(usage ? { title: `Session cost ${usage}` } : {}), actions: { click: "status.cost" } } }] : []),
 			...(background ? [background] : []),
 			submit,
@@ -362,4 +355,43 @@ export function composerNodes(f: ComposerFacts, above: TspNode[] = []): TspNode[
 			c: [...above, ...(f.context ? [contextMeter(f.context)] : []), ...(drawing ? [drawing] : []), ...(f.chips ? [f.chips] : []), ...(wave ? [wave] : []), line, bar],
 		},
 	];
+}
+
+export interface WorkingFacts {
+	/** Wall time of the running turn when the row is first drawn; Tern clocks it from there. */
+	turnAgeMs?: number;
+	/** What the turn is doing; omp's default is "Working…". */
+	label?: string;
+	/** The terminal draws `shimmer` (hello `kinds`); without it the label is plain muted text. */
+	shimmer?: boolean;
+}
+
+/**
+ * omp's dock working row (`dock/working.tsx`), the turn's one live indicator: a `starburst` spinner that is a
+ * direct child of the `omp.working` row, which Tern paints as the Spindle mark, then the turn clock, a
+ * separator and the shimmering label. Tern's own sheet sizes, animates and centres the `omp.hud.*` shape, and
+ * holds the mark still on a hidden or covered pane, so nothing here ticks.
+ */
+export function workingNodes(f: WorkingFacts): TspNode[] {
+	const label = f.label || "Working…";
+	const labelNode: TspNode = f.shimmer
+		? { id: "working-label", k: "shimmer", p: { role: "omp.working.label", spans: [{ t: label, s: "muted" }], mode: "classic", palette: { low: "dim", mid: "muted", high: "accent" } } }
+		: { id: "working-label", k: "text", p: { role: "omp.working.label", spans: [{ t: label, s: "muted" }], wrap: "none", truncate: "end" } };
+	return [{
+		id: "hud-activity", k: "row", p: { role: "omp.hud.activity" },
+		c: [{
+			id: "hud-status", k: "col", p: { role: "omp.hud.status" },
+			c: [{
+				id: "working", k: "row", p: { role: "omp.working", align: "center", gap: "sm" },
+				c: [
+					{ id: "working-spin", k: "spinner", p: { style: "starburst", tone: "accent" } },
+					...(f.turnAgeMs !== undefined ? [
+						{ id: "working-age", k: "elapsed", p: { age: Math.max(0, Math.round(f.turnAgeMs)), format: "short", title: "This turn’s wall time" } },
+						{ id: "working-sep", k: "text", p: { role: "omp.working.sep", text: "·" } },
+					] : []),
+					labelNode,
+				],
+			}],
+		}],
+	}];
 }

@@ -41,13 +41,13 @@ describe("UI trace", () => {
 		const row = (id: string, role: string, state = "") => [id, role, state, ""] as [string, string, string, string];
 		const f = (seq: number, busy: boolean, ...rows: ReturnType<typeof row>[]): TraceFrame => ({ k: "frame", at: seq, seq, trigger: "x", busy, rows });
 		const found = findFlicker([
-			f(1, true, row("u", "pi.user")),
-			f(2, true, row("u", "pi.user"), row("a", "pi.assistant")),
-			f(3, true, row("u", "pi.user"), row("g", "tern.work-live")),
-			f(4, true, row("u", "pi.user"), row("g", "tern.work", "Failed 2 steps")),
-			f(5, true, row("u", "pi.user"), row("g", "tern.work-live")),
+			f(1, true, row("u", "omp.user")),
+			f(2, true, row("u", "omp.user"), row("a", "omp.assistant")),
+			f(3, true, row("u", "omp.user"), row("g", "tern.work-live")),
+			f(4, true, row("u", "omp.user"), row("g", "tern.work", "Failed 2 steps")),
+			f(5, true, row("u", "omp.user"), row("g", "tern.work-live")),
 			// Near miss: settling after agent_end is not flicker.
-			f(6, false, row("u", "pi.user"), row("g", "tern.work", "Done 2 steps")),
+			f(6, false, row("u", "omp.user"), row("g", "tern.work", "Done 2 steps")),
 		]).map((x) => `${x.kind} ${x.id}`);
 		expect(found).toEqual(["vanished a", "settled-while-busy g", "state-flip g"]);
 	});

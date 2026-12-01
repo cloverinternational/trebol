@@ -429,10 +429,9 @@ describe("Tern regions and dock structure", () => {
 			expect(sizes).not.toMatch(/font(-size)?\s*:[^;}]*\d(\.\d+)?px/);
 			expect(sizes).not.toMatch(/line-height\s*:\s*\d(\.\d+)?px/);
 		}
-		// The composer's own text is Tern's plain-px rule, so the sheet restates it against the terminal font.
-		// Program sheets get no specificity from their [data-scope] prefix, so the rule must match the chat skin's
-		// `.sf-chat-reader .sf-col[data-role^='omp.editor'] .sf-editor` (0,4,0) and win by sheet order.
-		expect(PI_COMPOSER_CSS).toMatch(/\.sf-col\[data-role\^='omp\.editor'\] \[data-role='omp\.composer\.line'\] > \.sf-editor \{[^}]*font-size: calc\(var\(--sf-fs, 13px\) \* 14 \/ 13\)/);
+		// The pane is omp's chat surface, so Tern's chat skin sizes and faces the composer and the messages;
+		// the sheet must not restate them (on 0.9.40 a restatement only drew them smaller than native).
+		expect(PI_COMPOSER_CSS).not.toMatch(/omp\.editor|omp\.composer\.line|\.sf-md \.md \{|data-role='pi\.(user|assistant)'\]/);
 		expect(PI_COMPOSER_CSS).not.toContain("${");
 	});
 
@@ -460,10 +459,12 @@ describe("Tern regions and dock structure", () => {
 			expect(nodes.get("work-now")?.p?.text).toBe(" · make -j8");
 			// No floating card: the status band clips its children, so the list lives in the work sheet.
 			expect(nodes.has("work-card")).toBe(false);
-			// The dock's own clock: an `elapsed` next to Stop while the turn runs, and nothing once it settles.
-			expect(nodes.get("composer-turn")?.p).toMatchObject({ role: "omp.composer.turn", format: "short" });
+			// The turn's one live indicator is omp's Spindle working row, and it leaves once the turn settles.
+			expect(nodes.has("composer-turn")).toBe(false);
+			expect(nodes.get("working")?.p?.role).toBe("omp.working");
+			expect(nodes.get("working-spin")?.p).toMatchObject({ style: "starburst" });
 			fake.emit({ type: "agent_end" } as never);
-			expect(replay(writes).has("composer-turn")).toBe(false);
+			expect(replay(writes).has("working")).toBe(false);
 		} finally {
 			removeRunningWork("bg-1");
 			removeRunningWork("agent-1");

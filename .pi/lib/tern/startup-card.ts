@@ -100,7 +100,24 @@ function topLevelDirectories(root: string): string[] {
 	} catch { return []; }
 }
 
-export function watchRepo(root: string, gitDir: string | undefined, onChange: () => void): () => void {
+/**
+ * The top-level folders git ignores (`artifacts/`, `target/`, …): nothing inside them can change `git status`,
+ * so the card need not watch them, and recursing into them was most of watchRepo's ~135 ms startup block.
+ * One `git check-ignore` for every name; any failure means "ignore nothing".
+ */
+export function ignoredTopLevel(root: string): Promise<ReadonlySet<string>> {
+	const names = topLevelDirectories(root);
+	if (names.length === 0) return Promise.resolve(new Set());
+	return new Promise((resolve) => {
+		const child = execFile("git", ["-C", root, "--no-optional-locks", "check-ignore", "-z", "--stdin"], { timeout: 5_000, maxBuffer: 1 << 20 }, (_error, stdout) => {
+			// Exit 1 means none is ignored; anything else is treated the same, so the card keeps watching.
+			resolve(new Set(String(stdout ?? "").split("\0").filter(Boolean).map((name) => name.replace(/\/$/, ""))));
+		});
+		child.stdin?.end(names.map((name) => `${name}/`).join("\0") + "\0");
+	});
+}
+
+export function watchRepo(root: string, gitDir: string | undefined, onChange: () => void, ignored: ReadonlySet<string> = new Set()): () => void {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const fire = () => {
 		clearTimeout(timer);
@@ -115,7 +132,7 @@ export function watchRepo(root: string, gitDir: string | undefined, onChange: ()
 	const onGitDir = (name: string | null) => !name || !(name.endsWith(".lock") || name.startsWith("objects/"));
 	// Top-level entries that nobody recurred into still refresh the card: their creation and removal land here.
 	add(root, false, onWorktree);
-	const trees = topLevelDirectories(root).slice(0, MAX_WATCHED_TREES);
+	const trees = topLevelDirectories(root).filter((name) => !ignored.has(name)).slice(0, MAX_WATCHED_TREES);
 	for (const entry of trees) add(join(root, entry), true, onWorktree);
 	if (gitDir) add(gitDir, false, onGitDir);
 	return () => {

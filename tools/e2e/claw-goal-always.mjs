@@ -22,6 +22,8 @@ import assert from "node:assert/strict";
 
 const repo = resolve(fileURLToPath(new URL("../../", import.meta.url)));
 const JUDGE_MARK = "Evaluate the goal using observed evidence";
+// The worker's launch line is the product's, not a copy: the same helper the daemon uses.
+const { taskFile, taskInstruction } = await import(join(repo, ".pi/lib/claw/spawn.ts"));
 
 /** One scenario at a time: a real pi process against a scripted provider. */
 async function scenario({ name, marker, main, judge, prompt }) {
@@ -37,7 +39,6 @@ async function scenario({ name, marker, main, judge, prompt }) {
 	// The run record, task file and goal spec exactly as the daemon writes them.
 	const { ClawStore } = await import(join(repo, ".pi/lib/claw/store.ts"));
 	const { startGoal, goalSpecOf, applyGoalEvent, goalRow } = await import(join(repo, ".pi/lib/claw/goal.ts"));
-	const { taskFile } = await import(join(repo, ".pi/lib/claw/spawn.ts"));
 	const store = new ClawStore(clawDir);
 	const task = `Create the proof file ${marker} and report.\n\n- The file must exist when you report.\n- Report with claw_finish and list the file as evidence.`;
 	const at = new Date().toISOString();
@@ -88,7 +89,7 @@ async function scenario({ name, marker, main, judge, prompt }) {
 		"--extension", join(repo, "extensions/swarm-goal/extension.ts"),
 		"--no-tools", "--tools", "bash,claw_finish,claw_goal",
 		"--no-skills", "--no-context-files", "--mode", "json", "--print", "--approve", "--",
-		prompt ?? `Read and execute your Claw task file in full: ${store.taskPath(runId)}`,
+		prompt ?? taskInstruction(store.taskPath(runId)),
 	];
 	const child = spawn(executable, args, {
 		cwd: workspace,
@@ -186,7 +187,7 @@ const goals = (result) => result.events.filter((e) => e.type === "goal").map((e)
 		assert.equal(result.goal?.endReason, "finish");
 	});
 	check("the launch prompt never carried the goal", () => {
-		const prompt = `Read and execute your Claw task file in full: ${join("claw", "runs", `${result.runId}.task.md`)}`;
+		const prompt = taskInstruction(join("claw", "runs", `${result.runId}.task.md`));
 		assert.ok(!prompt.startsWith("/"), prompt);
 	});
 }

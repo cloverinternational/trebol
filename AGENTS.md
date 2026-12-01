@@ -371,6 +371,7 @@ extension/render bridge.
 | `web_fetch`, `deepwiki`, `browser_get_page` | `extensions/research-tools/extension.ts` | Extension-local bounded evidence fetcher; provenance and network policy are coupled requirements. |
 | `transcribe_file`, `/voice`, `/voice-settings` | `extensions/voice/index.ts` | Vendored Pi Voice sources (MIT; `LICENSE` beside them, origin recorded under **Voice (dictation) builtin**). `src/index.ts` registers the tool, commands and shortcut and loads `src/runtime.ts` lazily on first press; capture/transcription live in `dictation-controller.ts`, `transcription-service.ts` and `vad.ts` (dynamic native imports), the recording meter in `visualizer.ts` paints plain-text widget lines. Model setup is explicit and local; the agent must ask before any package-manager command. |
 | `tern` | `extensions/tern-browser/extension.ts`; model-visible via `swarmSurfaceFor` in `.pi/lib/runtime/swarm-tool-gating.ts` | `.pi/lib/tern/browser.ts`: one agent tool for Tern browsers, panes and tabs, scoped to the caller pane's tab plus tabs this process created with `new_tab`. Browsers are regular signed-in ones (`open` focuses the target pane, runs `tern ctl browser open`, and tracks the one new block only if it lands in the target's tab; two new blocks at once is rejected). Ops: `list`; `new_tab` (optional absolute `cwd`, no command); `rename_tab` (only tabs it created); `open` (optional `block` target pane, default this pane); `blocks`, `goto`, `snapshot`, `act`, `capture` (browser blocks in scope); `split`; `focus`; `close` (only blocks it created: never this pane, never a user block). Ownership is in-process memory: after `/reload` agent-created blocks are readable but not closable. No session, cookie or profile operations, no arbitrary commands, no pane move. Subprocesses take the cancellation signal and report bounded errors. Unit: `npx vitest run .pi/test/tern/browser.test.ts .pi/test/tern/browser-handler.test.ts`; live: `npx vite-node tools/e2e/tern-browser-harness.mjs` (needs `TERN_PANE`). Runtime detection: `detectBackendSync()`/`probePaneRuntime()` (`.pi/lib/panes/install-probe.ts`) prefer the native runtime and otherwise fall back to herdr (`.pi/lib/panes/herdr.ts` over its CLI/socket API, numeric facade over its string pane ids, ownership enforced per process). On a fallback the schema carries only `PANE_OPS`, so no advertised op can fail by construction; with no runtime the tool is not registered and `/pane-runtime` plus one dismissible session-start prompt (`.pi/lib/ui/pane-runtime-setup.ts`) offer the install. Unit: `npx vitest run .pi/test/panes`; live: `HERDR_LIVE=1` with a running `herdr server`. |
+| `whiteboard` | `extensions/tern-browser/extension.ts` (native Tern runtime only); model-visible via `swarmSurfaceFor` | `.pi/lib/tern/whiteboard.ts` (bridge client, SVG, verification) and `.pi/lib/tern/whiteboard-compose.ts` (composites), plus the window plugin `tern-plugins/whiteboard` (id `trebol-whiteboard`). Tern 0.9.40 exposes whiteboards (canvas blocks) as `cx.whiteboard` open/read/edit in window Lua only; the tool writes `<id>.trebol-wb.json` under `$XDG_RUNTIME_DIR/trebol-whiteboard-<user>` (0700), runs `tern open` on it, and the plugin's `tern.route.open` (suffix + origin `cli` only) answers with `<id>.answer.json` then a `<id>.done` marker. Ops: `list`, `open`, `read`, `edit`, `look`, `undo`/`redo` (`ctl canvas key`; `cx.whiteboard` has no history), `setup` (`tern plugin link`). `edit` passes Tern's edit list through (one undo step, none land on failure) and adds: **composites** `sticky`, `table`, `chart` (bar/line/pie) and `diagram` (layered nodes, arrows by ref, back edges curved), expanded into native editable shapes grouped under the caller's ref, auto-placed in free space in the user's view (a `show` with toolbar margin when they land outside it); concurrent composites serialise under a per-board lock (`withBoardLock`, a request-dir lock file spanning read→expand→edit) so two agents cannot pick the same slot; arrows naming a sticky attach to its rect (Tern refuses arrows to groups) and Tern's errors are mapped back to the caller's edit number. **SVG**: Tern's UI rasterizes SVG with resvg but `cx.whiteboard` `add image` decodes only PNG/JPEG/GIF/WebP, so an SVG file or inline `svg` markup is rasterized with `@resvg/resvg-js` (root runtime dependency, loaded lazily, system fonts) at 2x and inserted at its own size; relative hrefs are absolutized because resvg-js 2.6.2 ignores `fitTo` once `resourcesDir` is set. **Verification** after every edit unless `verify:false`: read back, then `inspectBoard` reports overlaps (framing, same-group and connector pairs exempt), arrows/lines through shapes they do not join (straight exact; elbow on both L paths and curve on its chord, reported as "may"), labels likely too big for their shape (estimate), shapes outside the view and Tern's notes; plus a picture that never moves focus (`look` and verification both use `capturePreview`: a passive screen shot when the block is on screen, else the hash-addressed document render, polled for up to 5 s because the document lags an edit); the old `captureCanvas` focus-then-return path is gone. Measured colour rule: `color` is outline and label, and a fill only shows solid when `color` matches it. **Diagnostics**: the `edits` schema declares every field an edit accepts and sets `additionalProperties: true`, because a client that validates the call against this schema drops whatever it does not find there — with only `op` declared, every `add` arrived as `{"op":"add"}` and Tern answered "add toma un `type`" with no trace of the caller's intent (trebol#482). A `type`-less `add` is now refused before the request file is written (`normalizeEdits`), and every Tern edit failure is framed by `editFailure` with the board, the edit count, the edit as the caller wrote it (its own index, not Tern's expanded position), the keys that actually arrived, bounded JSON, the field list for `add` and a named diagnosis when only `op` survived; Tern's own text is kept verbatim because it is the evidence. Never sends a request unless `tern plugin list --json` reports the plugin `ready`. Unit: `npx vitest run .pi/test/tern/whiteboard.test.ts`; live: `node --experimental-strip-types tools/e2e/tern-whiteboard.mjs` (needs `TERN_PANE`; opens and closes its own board). |
 | `enter_plan_mode`, `exit_plan_mode` | `extensions/swarm-plan-mode/extension.ts` | `.pi/lib/context/swarm-plan-mode.ts`; plan approval is separate from implementation. |
 | `/auto on|off|status` | `extensions/swarm-auto/extension.ts` | Opt-in session-local autonomous continuation. Contributes `auto:on/off` through the existing `pi-swarm-footer-segments` registry; it never replaces the footer slot. Ask-user now uses the replacement interactive questionnaire; the former ask tool’s automatic consultation is not supported. `before_agent_start` supplies bounded branch and tracked-worktree context; settled `agent_end` follows an explicit progress marker only while idle. No global provider limits or policy gates are changed. |
 | `ask_user_question` | `extensions/ask-user/extension.ts` | Ask-user uses `eko24ive/pi-ask` at commit `49482b7e5d0d57be8af1db81f490f6e860792cfb` (MIT; LICENSE beside it). Private implementation, docs and tests live within `extensions/ask-user/`. The canonical tool name remains `ask_user_question` with the new questionnaire schema. |
@@ -380,7 +381,7 @@ extension/render bridge.
 | `scheduler`, `/goal`, `/loop` | `extensions/swarm-goal/extension.ts` | `.pi/lib/tools/swarm-goal.ts`; session-local scheduling and evidence-based goal continuation without a turn cap. Replaces the separate CronCreate/List/Delete and ScheduleWakeup TUI tools. It also exposes a `GoalHost` control surface (`establish`/`widen`/`clear`/`status`/`observe`) that Claw drives for every worker's always-on completion goal: Pi gives each extension its own API object *and* its own module instance (measured), so the host is published on `globalThis[Symbol.for("pi-swarm-goal-hosts")]` keyed by session id (`goalHostForSession`) — a module-level WeakMap is not visible across extensions. Establishing before the goal extension registers does not queue: the worker reports the goal `unavailable` instead. See `docs/claw/README.md`. |
 | `/upgrade`, `/upgradegoal` | `extensions/upgrade-prompt/extension.ts` | `.pi/lib/tools/swarm-goal.ts` via the same session-keyed `goalHostForSession`/`establishGoal` surface Claw uses, so `/upgradegoal` needs the `swarm-goal` extension loaded in the same process. The `/upgrade` wrapper is both the goal condition and the submitted turn — one template, no drift — and the goal is established before the turn is sent. Empty input, a condition over the 4000-character goal limit, an already-active goal, and a missing host each refuse with a warning and send nothing, because degrading to a plain upgrade would leave the user believing a goal is running. Unit: `.pi/test/tools/upgrade-prompt.test.ts` (the goal host there is the real `registerSwarmGoal`). |
 | Session wake-up delivery | `.pi/lib/runtime/session-wakeup.ts` | Background-agent completion and swarm-goal share custom-message delivery with triggerTurn, generation guards, and shutdown invalidation. No runtime imports from vendor. |
-| `/claw`, `claw_spawn`, `claw_list`, `claw_read`, `claw_send`, `claw_cancel`, `claw_trigger`, `claw_set_keep`, `claw_close`, `claw_resume`; worker `claw_finish`, `claw_goal` | `extensions/claw/extension.ts` (orchestrator tools and `/claw`; worker gate plus `claw_finish`/`claw_goal` when `PI_CLAW_RUN` is set) | `.pi/lib/claw/`: `store.ts` (file state; runs, triggers and inbox items carry the owning orchestrator session and its Tern pane, and each session has its own inbox cursor under `.swarm/claw/sessions/`, so several Claw sessions share one workspace and daemon without receiving each other's runs), `inbox.ts` (per-session delivery), `spawn.ts` (launch phases, task file, derived goal, `launchPrompt`), `upgrade-prompt.ts` (the `/upgrade` template, shared with `extensions/upgrade-prompt`; a fresh worker's first turn is that template around its task-file line unless the run has `upgrade: false`), `goal.ts` (always-on completion goal state, brakes, resume generations), `resume.ts` (keep-open reachability and relaunch on the recorded session), `daemon.ts` (singleton reconciler, goal events, one long-run warning), `launcher.ts` (Tern, `--session` for a resume), `preflight.ts` (launch gate), `prereqs.ts` (the mandatory `pi`/`tern`/`rg` probe and install offer `/claw on` runs before enabling anything; `launcher.ts` honours `TERN_BIN` so the probe and the spawn agree, and `spawn.ts` refuses a run before its Hoja issue exists when the Tern CLI is unusable), `supervisor.ts` (the single tab-close point, which honours `keepOpen`), `child.ts` (worker events). A worker's goal is derived from its task and established after launch in its own process, never in the launch prompt; it has no cap or deadline and ends only on MET, IMPOSSIBLE, `claw_finish` (cleared before the report), a question, cancellation or a terminal state, and a `claw_resume` arms the next generation of it. Docs: `docs/claw/README.md`; live: `node tools/e2e/claw-goal-always.mjs`; two sessions as two processes: `node --experimental-strip-types tools/e2e/claw-two-orchestrators.mjs`; mutations: `node tools/claw/mutation-check.mjs`. |
+| `/claw`, `claw_spawn` (`project` optional: omit it and the run is local, with the Claw store as its record and no issue; `Run.noIssue`, a refused project/parent before any write when the daemon has no board, and `ClawHoja.findIssueByIdentifier`; optional `parent`: the worker issue becomes its sub-issue, same team, validated before any write), `claw_list`, `claw_read`, `claw_send`, `claw_cancel`, `claw_trigger`, `claw_set_keep`, `claw_close`, `claw_resume`; worker `claw_finish`, `claw_goal` | `extensions/claw/extension.ts` (orchestrator tools and `/claw`; worker gate plus `claw_finish`/`claw_goal` when `PI_CLAW_RUN` is set) | `.pi/lib/claw/`: `store.ts` (file state; runs, triggers and inbox items carry the owning orchestrator session and its Tern pane, and each session has its own inbox cursor under `.swarm/claw/sessions/`, so several Claw sessions share one workspace and daemon without receiving each other's runs), `inbox.ts` (per-session delivery), `spawn.ts` (launch phases including the board-less `prepareLocalRun`, task file that states whether there is an issue, derived goal, `launchPrompt`), `upgrade-prompt.ts` (the `/upgrade` template, shared with `extensions/upgrade-prompt`; a fresh worker's first turn is that template around its task-file line unless the run has `upgrade: false`), `goal.ts` (always-on completion goal state, brakes, resume generations), `resume.ts` (keep-open reachability and relaunch on the recorded session), `daemon.ts` (singleton reconciler, goal events, one long-run warning), `launcher.ts` (Tern, `--session` for a resume), `preflight.ts` (launch gate), `prereqs.ts` (the mandatory `pi`/`tern`/`rg` probe and install offer `/claw on` runs before enabling anything; `launcher.ts` honours `TERN_BIN` so the probe and the spawn agree, and `spawn.ts` refuses a run before its Hoja issue exists when the Tern CLI is unusable), `supervisor.ts` (the single tab-close point, which honours `keepOpen`), `child.ts` (worker events). A worker's goal is derived from its task and established after launch in its own process, never in the launch prompt; it has no cap or deadline and ends only on MET, IMPOSSIBLE, `claw_finish` (cleared before the report), a question, cancellation or a terminal state, and a `claw_resume` arms the next generation of it. The worker's ending call is never batched: `claw_finish` is registered `executionMode: "sequential"` (Pi serializes a batch that contains it) and the worker's `tool_call` preflight refuses any finish that shares its assistant message with another call, or that a tool issued on the model's behalf, recording nothing and telling the model to call it alone (`finishBatchRefusal`/`batchToolCallIds`). Docs: `docs/claw/README.md`; live: `node tools/e2e/claw-goal-always.mjs`; two sessions as two processes: `node --experimental-strip-types tools/e2e/claw-two-orchestrators.mjs`; mutations: `node tools/claw/mutation-check.mjs`; batching: `.pi/test/claw/finish-never-batched.test.ts` against Pi's real agent loop. |
 | `vault_add`, `vault_approve`, `vault_exec`, `vault_list`, `vault_two_person_status` | `extensions/swarm-history-vault-tools/extension.ts` | `.pi/lib/tools/swarm-vault-tools.ts`; never expose secret values. |
 | `vault` | `extensions/vault/extension.ts` | `.pi/lib/tools/swarm-vault-tools.ts`; transparent global credential storage, with explicit user-risk warning. |
 | `mcp__<server>__<tool>` | `extensions/mcp-fallback/extension.ts`, `extensions/swarm-websearch/extension.ts` / `packages/tools/mcp/src/index.ts` | Provider-neutral declared MCP bridge; manifests, allowlists, transport, and auth are the seam. |
@@ -655,9 +656,14 @@ hand-drawn table. Tern 0.9.5 draws and *clocks* the parts that change every seco
 - A running step is **open** over a bounded live window (`tailWindow`, `STEP_LIVE_LINES`); a settled step is
   folded to its head, and Ctrl+O opens every step. Do not clamp with a `tool` `preview`: Tern's previews give
   way inside an open tool, and removing a preview does not re-fold a step, so the body would stay visible.
-- The dock carries the turn too: an `elapsed` (`omp.composer.turn`) sits beside Stop only while busy, and a
-  fact chip with no reachable action is a plain label (`modelSelectable`), because a click that can only write
-  "unavailable" into the transcript is a trap.
+- The dock carries the turn as omp's **working row** (`composer-view.ts` `workingNodes`, Tern 0.9.40+):
+  `omp.hud.activity` › `omp.hud.status` › `omp.working` holding a `starburst` spinner, the turn's `elapsed`, a
+  `·` and a `shimmer` "Working…" label, above the queue. The spinner must be a **direct** child of the
+  `omp.working` row: only then does Tern paint the Spindle mark (`span.sf-spindle`) and hold it still on a
+  hidden or covered pane. The row's `age` is taken once per appearance (`#workingRow`) and re-sent unchanged,
+  so a keystroke never restarts the clock; it is re-seeded when an ask/btw/annotate card or the git sheet gave
+  the dock back. There is no clock in the composer bar. A fact chip with no reachable action is a plain label
+  (`modelSelectable`), because a click that can only write "unavailable" into the transcript is a trap.
 - A Bash step's label is the **description** (else the caller's name, else the bounded command), `title` is
   empty, and opening it shows the command (`code`, role `omp.tool.bash.command`) before the output, because
   the label is intent. When the label already is the whole command, the body is output only, so nothing is
@@ -666,12 +672,13 @@ hand-drawn table. Tern 0.9.5 draws and *clocks* the parts that change every seco
 - An `apply_patch` is a diff, not a status word: `patchSections` splits the V4A body per file (dropping the
   `***` markers), the head names the files with `+a −d`, and each file draws a Tern `diff` node. Folded once
   settled, like every other step.
-- The card body is one `col` (`tern.work-body`, `gap: "sm"`), so steps read as a tree by indentation and Tern
-  never draws its kind-change hairline (`.sf-tool-hr`) between a step and its neighbours. `work-style.ts`
-  hides the nested `.sf-tool-ic`: the card head owns the turn's glyph, each step is named by its label (Bash:
-  the description). Steps are indented 18px and their bodies 12px more, so depth is the only guide. Keep every selector
-  inside Tern's subset (no `:has()`, no `~`, no leading region element). The one control is the muted
-  `Inspect steps` text line at the end of the tree; do not add a chip row back.
+- The card body is one `col` (`tern.work-body`, `gap: "sm"`), so Tern never draws its kind-change hairline
+  (`.sf-tool-hr`) between a step and its neighbours. Steps keep Tern's **native** look, as omp draws them: each
+  step shows its own icon (`.sf-tool-ic`, picked by `name`), Tern's own indentation and the 1px rail it draws
+  beside inline step bodies (0.9.40). The card head uses `name: "proc"` (activity icon); any name Tern does not
+  know draws the plug. `work-style.ts` only styles the Inspect line, the task line and the quiet live card. Keep
+  every selector free of a leading region element (`:has()` and `~` parse since 0.9.40). The one
+  control is the muted `Inspect steps` text line at the end of the tree; do not add a chip row back.
 - Text in program sheets follows the terminal font: write sizes as `calc(var(--sf-fs, 13px) * N / 13)`, never
   plain `px`. Tern documents a 13px design zoomed by `font / 13`, but the Tern 0.9.5 Linux desktop view sets
   `--sf-fs` to the raw font with no zoom, so plain px (ours and Tern's own composer rules) froze there while
@@ -679,6 +686,22 @@ hand-drawn table. Tern 0.9.5 draws and *clocks* the parts that change every seco
   the `[data-scope]` prefix adds no specificity, so each override matches the chat skin's specificity through
   role ancestors (`omp.composer.bar`, `omp.composer.line`). `dock.test.ts` pins this. Verify font changes in
   the desktop window, not only headless, with `tern ctl dump <selector>` at two `tern ctl font` sizes.
+- The pane is **omp's chat surface** (Tern 0.9.40+): `TernInlineSurface.open` sends `role: "omp.session"`
+  (implies `chat: true`), exactly as omp does, and the transcript uses omp's roles — `omp.user` (card, chatPart
+  prompt: the right-aligned bubble and a scrollbar mark) and `omp.assistant` (col, chatPart reply, read by
+  `cx.agents`). Tern's chat skin (Reader / Spine / Console) then draws prose in `--sans`, code and machine text in
+  mono, the reader column and the composer's type scale, so **no sheet restates faces or composer sizes**
+  (`dock.test.ts` pins that); a restatement only drew them smaller than native. `npm run lint:tern` still measures
+  the computed `fontFamily` of those boxes (`text-face`) with a coverage guard. Our own `pi.user.action*` row keeps
+  its role.
+- Reasoning is shown, folded, as omp's thought (`thoughtNode` in `bridge.ts`): a `section` role `omp.thinking`
+  with chatPart `thought` inside the reply (`collapsed: true`), its head child keyed `head`. While it streams it is
+  `omp.thinking.live` with `live: true` and a head of a `starburst` spinner, "Thinking…" and a Tern-clocked
+  `elapsed`; the first answer token or `thinking_end` freezes its duration ("Thought for Ns"). Tern chains
+  consecutive thoughts and honours *Expand thoughts*. Redacted thinking is never drawn. Inside a work card the
+  same section draws without `chatPart` (a thought part only means something inside a reply).
+- Shell fences in model text keep Tern's **Run** button, pinned to the session folder: reply and narration `md`
+  carry `cwd` = `sessionManager.getCwd()`, so Run never executes in whatever folder the pane drifted to.
 - Markdown callouts are theme-neutral: `.pi/lib/tern/markdown-style.ts` (sheet `markdown`) replaces Tern's
   `--accent` fill with a `--l3` hairline and quiet icon; only warning/caution keep `--warn` on rule and icon.
   Mermaid figures are one opaque `svg`, so diagram look is steered through the `mermaid` prompt section
@@ -791,7 +814,8 @@ of the session) plus `tern ctl click '[data-id$="msg-<entry>.edit"]'`.
 
 Measured check without a model: `npm run lint:tern` (`tools/tern/style-lint.mjs`) replays the recorded
 fixtures through the real bridge into a headless Tern at four widths and reports spilled boxes, clipped
-lines, off-scale type, sheet parse errors and deleted-then-re-added stateful nodes; Tern's own sheet bleed is
+lines, off-scale type, text drawn in the wrong face, sheet parse errors and deleted-then-re-added stateful nodes;
+Tern's own sheet bleed is
 the only accepted measurement (`tools/tern/style-lint.baseline`). `npm run lint:tern:self-test` seeds each
 defect and fails if a rule stays silent, so keep a green run honest by running it after changes to the
 sheets or to the node shapes in `bridge.ts`.
@@ -836,6 +860,22 @@ recorder and the try-it pane — are exactly the refused case, so configure voic
 or by writing `pi-voice.json`. Verified by `.pi/test/tern/ext-shortcuts.test.ts` (6 cases) and
 `.pi/test/tern/voice-surface.test.ts` (meter node, escapes stripped, in-place update, removal,
 refusal); the full Tern suite is 39 files / 514 tests.
+
+### Pane startup: paint first, then load Pi
+
+`.pi/lib/tern/run.ts` statically imports only the paint path (`tsp.ts`, `startup-card.ts`, `composer-style.ts`,
+`composer-view.ts`, `startup-session.ts` — Node built-ins only). On the hello reply it opens the surface
+(`role: "omp.session"`), sends the logo blob and renders a **skeleton**: the startup card, omp's Spindle working
+row reading "Starting Pi…" and an empty composer. Only then does `loadPi()` dynamically import the Pi SDK,
+pi-tui, `bridge.ts` and the rest; starting that import before the reply held the event loop and delayed the
+reply ~350 ms. `PiTernBridge` adopts the open surface (`surface`, `sentBlobs` options), so its first frame
+diffs against the skeleton. Until the session is bound, every input byte is kept and replayed in order
+afterwards (acks still reach the skeleton surface immediately), so nothing typed during load is dropped.
+Measured with `python3 -I artifacts/tern-0.9.40/startup-scratch/bench.py 7` (warm, median): first frame
+870 → 54 ms, ready-to-type 1,105 → 959 ms (the startup card's recursive watchers are now created 2 s after
+startup, off the `session_start` path). Not fixed: jiti's transpile cache lives in tmpfs `/tmp/jiti`, so the
+first pane after a reboot still needs ~3 s to become interactive (it is painted at ~55 ms regardless); moving
+it means changing `TMPDIR` for the load window, which child processes would inherit.
 
 ### Session durability in a pane
 
@@ -925,6 +965,10 @@ clears it until the next stroke. The poll never steals focus (`capturePreview` p
 and skips a pane box it cannot name instead of throwing; a failed capture keeps the last good frame. A
 new stroke after Attach or Hide brings the preview back. Blobs are sent before the frame that
 references them, as with artifact previews.
+
+**Agent drawing.** The composer path above is for the user's own ink. For the agent to draw, read or
+revise a whiteboard it uses the `whiteboard` tool (see the capability locator); its `look` reuses this
+capture.
 
 **Which canvas is ours (ownership).** `ctl state` reports every canvas in the window, and at most one
 of them is `focused`; with several tabs open that one is frequently somebody else's. The bridge
@@ -1597,6 +1641,10 @@ root and the git directory watched without it. Every watcher is created through
 `watchSafely()`, which owns the asynchronous `'error'` event — a `try/catch`
 around `watch()` cannot see `ENOSPC`, and an unlistened event aborts the
 process. A watcher that fails is dropped, and the card keeps its last state.
+Top-level folders git ignores (`ignoredTopLevel`, one `git check-ignore`) are not
+watched at all, since nothing in them changes `git status`. Creating the watchers
+holds the event loop ~130 ms, so the bridge renders the card first and arms them
+`REPO_WATCH_DELAY_MS` (2 s) after startup, then re-reads once for anything missed.
 Tests: `.pi/test/tern/startup-card-watch.test.ts` and the live watcher checks in
 `tools/e2e/tern-startup-card.mjs`.
 

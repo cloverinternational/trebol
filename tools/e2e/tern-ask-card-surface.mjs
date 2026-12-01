@@ -73,7 +73,7 @@ function controlDock() {
 	] }];
 }
 
-const transcript = [{ id: "msg-a", k: "col", p: { role: "pi.assistant" }, c: [
+const transcript = [{ id: "msg-a", k: "col", p: { role: "omp.assistant" }, c: [
 	{ id: "msg-a-body", k: "md", p: { text: "The ask dialog keeps every answer reachable by tap." } },
 ] }];
 

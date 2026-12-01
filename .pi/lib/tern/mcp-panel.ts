@@ -6,7 +6,7 @@ const text = (id: string, value: string, tone = "neutral") => n(id, "text", { te
 const button = (id: string, label: string, act: string, variant = "quiet", disabled = false) => n(id, "button", { text: label, variant, disabled, size: "sm", actions: { click: act } });
 const spans = (value: string) => [{ t: value }];
 const kv = (id: string, rows: [string, string][]) => n(id, "kv", { items: rows.map(([k, v]) => ({ k: spans(k), v: spans(v) })) });
-const empty = (id: string, title: string, description: string) => n(id, "empty", { title, description });
+const empty = (id: string, title: string, description: string) => n(id, "empty", { title, text: description });
 
 function state(row: McpServerRow): string {
 	if (row.config?.enabled === false) return "Disabled";
@@ -121,7 +121,7 @@ export function mcpPanelNodes(m: McpController, columns = 100): TspNode[] {
 		] }));
 		body.push(n("mcp-tabs", "tabs", { active: m.tab, items: [{ id: "servers", label: "Servers" }, { id: "tools", label: "Tools" }, { id: "diagnostics", label: "Diagnostics" }] }));
 		if (m.tab !== "diagnostics") body.push(n("mcp-search", "input", { text: m.search.text, cursor: m.search.cursor, anchor: m.search.anchor, icon: "search", placeholder: m.tab === "tools" ? "Search tools and descriptions…" : "Search servers, scope or transport…", aria: "Search MCP inventory" }));
-		if (m.loading && !m.config && !rows.length) body.push(n("mcp-loading", "skeleton", { kind: "rows", count: 4 }));
+		if (m.loading && !m.config && !rows.length) body.push(n("mcp-loading", "skeleton", { shape: "rows", rows: 4 }));
 		else if (m.tab === "servers") body.push(serverView(m, columns < 100));
 		else if (m.tab === "tools") body.push(toolView(m, columns < 100));
 		else body.push(kv("mcp-diagnostics", [

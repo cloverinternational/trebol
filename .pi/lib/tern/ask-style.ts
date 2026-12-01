@@ -11,7 +11,7 @@
  * chain: the same table marks both translucent in glass windows, which is exactly where a dialog must not be.
  *
  * Scoped to the dialog's role, so no other card in the pane loses its glass. Stick to the selector subset
- * Tern supports (docs/reference/tern-site/styles/css.md): no `:has()`, no `~`, no leading region element.
+ * Tern supports (docs/reference/tern-site/styles/css.md): no leading region element (`:has()` and `~` parse since 0.9.40).
  *
  * Measured against a real render by tools/e2e/tern-ask-card-surface.mjs, which fails if this goes translucent.
  */

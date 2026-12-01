@@ -96,7 +96,7 @@ function editorDialog(columns) {
 }
 
 const transcript = [
-	{ id: "msg-a", k: "col", p: { role: "pi.assistant" }, c: [
+	{ id: "msg-a", k: "col", p: { role: "omp.assistant" }, c: [
 		{ id: "msg-a-body", k: "md", p: { text: "The mobile composer now has a labelled Send target, and the ask dialog keeps every answer reachable by tap." } },
 	] },
 ];

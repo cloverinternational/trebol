@@ -306,7 +306,7 @@ describe("TSP chunk encoder", () => {
 
 describe("Transcript render window", () => {
 	const earlier = (main: TspNode[]) => main.find((n) => n.id === "transcript-earlier");
-	const users = (main: TspNode[]) => main.filter((n) => n.p?.role === "pi.user").length;
+	const users = (main: TspNode[]) => main.filter((n) => n.p?.role === "omp.user").length;
 
 	it("a resumed session opens on its last turns, and older turns are one click away", () => {
 		const h = harness(persistedBranch(120));

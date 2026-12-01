@@ -67,6 +67,8 @@ export function swarmSurfaceFor(environment: GatingEnvironment): Set<string> {
   names.add("project_init");
   // Tern browser, pane and tab control is an intentional model-facing capability of the Tern pane.
   names.add("tern");
+  // Tern whiteboards (canvas blocks) through the bridge plugin; registered only on the native runtime.
+  names.add("whiteboard");
   names.add("hoja_project");
   for (const name of CLAW_TOOLS) names.add(name);
   for (const name of ["CronCreate", "CronList", "CronDelete", "ScheduleWakeup"]) names.delete(name);

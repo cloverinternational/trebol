@@ -95,6 +95,12 @@ export class HojaClient {
 		if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) throw new Error("Invalid Hoja timeout");
 	}
 
+	/** Both credentials resolve. Claw is usable without a board, so this — not a failed request — is what decides
+	 *  whether this process has one. It says nothing about the token being valid: that is only known on a call. */
+	get configured(): boolean {
+		return Boolean(this.url && this.token);
+	}
+
 	async gql<T>(query: string, variables: Record<string, unknown> = {}): Promise<T> {
 		// Token first: issue #415 pins the "name HOJA_TOKEN before LINEAR_TOKEN" message as the
 		// no-credentials case, so an unset endpoint must not shadow it.
@@ -206,11 +212,11 @@ export class HojaClient {
 	}
 
 	/** Adopt an issue the caller named, server-side and by exact identifier. A reused issue is never written to. */
-	async findIssueByIdentifier(identifier: string): Promise<IssueRef | undefined> {
-		const d = await this.gql<any>(`query ($first: Int!, $filter: IssueFilter) { issues(first: $first, filter: $filter) { nodes { id identifier } } }`,
+	async findIssueByIdentifier(identifier: string): Promise<(IssueRef & { teamId: string }) | undefined> {
+		const d = await this.gql<any>(`query ($first: Int!, $filter: IssueFilter) { issues(first: $first, filter: $filter) { nodes { id identifier team { id } } } }`,
 			{ first: 2, filter: { identifier: { eq: identifier } } });
 		const hit = (d.issues?.nodes ?? []).find((n: { identifier?: string }) => n.identifier?.toUpperCase() === identifier.toUpperCase());
-		return hit ? { id: hit.id, identifier: hit.identifier } : undefined;
+		return hit ? { id: hit.id, identifier: hit.identifier, teamId: hit.team?.id ?? "" } : undefined;
 	}
 
 	/** Reconciliation after a crash: an issue already created for this run carries its marker in the description.

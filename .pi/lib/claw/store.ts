@@ -36,7 +36,9 @@ export function clawStateDir(workspace: string): string {
 export type RunStatus = "launching" | "running" | "idle" | "awaiting_decision" | "awaiting_user" | "completed" | "failed" | "lost" | "cancelled";
 export const TERMINAL: readonly RunStatus[] = ["completed", "failed", "lost", "cancelled"];
 /** Where a run is in its launch sequence; persisted before each side effect so a restart knows what is safe to redo.
- *  create_dispatched: the Hoja create was about to be sent; its outcome may be unknown and is only ever reconciled. */
+ *  create_dispatched: the Hoja create was about to be sent; its outcome may be unknown and is only ever reconciled.
+ *  issue_created: the run is ready to launch. Normally that means its Hoja issue exists and was verified on read-back;
+ *  a run with `noIssue` reaches the same phase with its own record and task file written instead (see `Run.noIssue`). */
 export type RunPhase = "intent" | "create_dispatched" | "issue_created" | "tab_opening" | "tab_open";
 export type HojaRef = { issueId: string; identifier: string; teamKey: string; project: string; assignee: string };
 export type Finish = { outcome: "completed" | "failed" | "needs_user"; summary: string; evidence: string[]; at: string };
@@ -55,7 +57,9 @@ export type Origin = {
 	/** That orchestrator's Tern block (TERN_PANE): the run's worker tabs open in the Tern session holding it. */
 	pane?: number;
 };
-export type SpawnInput = Origin & { task: string; project: string; assignee?: string; label?: string; cwd?: string; provider?: string; model?: string; keepOpen?: boolean; upgrade?: boolean };
+/** `project` names a Hoja project. Omitting it starts a local run: no issue is created and the Claw store is the
+ *  run's record. Naming a project (or a `parent`, which is a sub-issue) requires a configured Hoja. */
+export type SpawnInput = Origin & { task: string; project?: string; assignee?: string; label?: string; cwd?: string; provider?: string; model?: string; keepOpen?: boolean; upgrade?: boolean; parent?: string };
 /** The worker process as it was when it reported `started`. A pid on its own cannot answer "is it still running":
  *  after a host reboot the number can belong to an unrelated process. `start` is the kernel start token, `commandHash`
  *  the argv, and `seenAt` the instant the worker itself reported being alive; see .pi/lib/claw/process.ts. */
@@ -73,6 +77,12 @@ export type Run = Origin & {
 	id: string; label: string; task: string; cwd: string; status: RunStatus; phase: RunPhase;
 	createdAt: string; updatedAt: string; project: string; assignee?: string; provider?: string; model?: string;
 	requestedAssignee?: string; requestId?: string; fireKey?: string; trigger?: string;
+	/** Existing Hoja issue this run's issue is filed under as a sub-issue; absent for a top-level issue. */
+	parent?: { id: string; identifier: string };
+	/** This run has no Hoja issue at all (it was spawned without a project): `project` is "", `hoja` stays unset, and
+	 *  the Claw store — run record, events, task file, finish — is the whole record of the work. Nothing may try to
+	 *  create, adopt, verify or report to an issue for it. */
+	noIssue?: true;
 	tab?: number; block?: number; sessionFile?: string; pid?: number;
 	/** Identity of the worker that owns `pid`: liveness is decided by this, never by PID existence alone. */
 	worker?: WorkerProcess;

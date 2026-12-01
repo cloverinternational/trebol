@@ -90,8 +90,9 @@ function lintScale(sheets) {
 					if (!SPACE_SCALE.includes(px)) record("warn", "space-scale", at, `${m[1]} ${value[0]} is outside the declared spacing scale`, line.trim());
 				}
 			}
-			// Selector subset: the engine drops the whole rule, so the style silently never applies.
-			if (/:has\(|~\s*[.[]/.test(line) && !line.trim().startsWith("*")) record("error", "selector-subset", at, "selector uses a feature Tern's engine rejects (`:has()`, `~`)", line.trim());
+			// Selector subset: a program sheet is prefixed with `[data-scope]`, so a selector that starts at a region
+			// element can never match and the style silently never applies. (`:has()` and `~` parse since 0.9.40.)
+			if (/^\s*\.sf-(region|main|dock|layer)\b/.test(line)) record("error", "selector-subset", at, "selector starts at a region element, which a scoped program sheet can never match", line.trim());
 			if (/\b(rem|ch|vh|vw)\b/.test(line) && /(width|height|margin|padding|font-size|gap)/.test(line)) record("warn", "length-unit", at, "length unit outside px/em/%/vw/vh; `rem` and `ch` are rejected by the engine", line.trim());
 		});
 	}
@@ -220,6 +221,7 @@ function measure(ctl, roles = []) {
 				text: node.text ?? "",
 				klass: node.class ?? "",
 				fontSize: style ? parseFloat(style.fontSize) : undefined,
+				fontFamily: style?.fontFamily,
 				path: style?.path ?? "",
 				visible: node.rect[2] > 0 && node.rect[3] > 0,
 			});
@@ -237,6 +239,37 @@ function measure(ctl, roles = []) {
 	const unique = new Map();
 	for (const el of elements) unique.set(`${el.role ?? ""}|${rectKey(el.rect)}|${el.text.slice(0, 40)}`, el);
 	return { regions, elements: [...unique.values()] };
+}
+
+/**
+ * The face text actually draws in. Tern's surface default is the terminal face, so a rule that intends prose in
+ * the UI face can stop matching without any node-shape test noticing: a `:last-child` that no longer holds, or a
+ * program sheet whose selector is weaker than a chat skin. These are computed styles from the real pane, not a
+ * reading of our sheet, so they catch both.
+ */
+function lintFonts(ctl, where) {
+	const families = (selector) => (ctl(`dump ${selector}`).elements ?? []).map((el) => el.fontFamily ?? "");
+	const count = (selector) => (ctl(`dump ${selector}`).elements ?? []).length;
+	const sans = (family) => /^Geist\b/.test(family);
+	const mono = (family) => /mono|Ioskeley/i.test(family);
+	const expect = (selector, ok, wanted) => {
+		for (const family of families(selector)) {
+			if (!ok(family)) record("error", "text-face", where, `${selector} draws in ${family || "no family"}, wanted ${wanted}`, "");
+		}
+	};
+	// A selector that silently stops matching passes every loop above with zero elements, so a rendered box of
+	// the same kind must produce at least one measured match for its prose.
+	const cover = (host, selector) => {
+		if (count(host) > 0 && count(selector) === 0) record("error", "text-face", where, `${selector} matches nothing although ${host} is rendered`, "");
+	};
+	cover("[data-role='omp.user']", "[data-role='omp.user'] .sf-md .md");
+	cover("[data-role='omp.assistant']", "[data-role='omp.assistant'] .sf-md .md");
+	cover("[data-role='omp.editor']", "[data-role='omp.editor'] .sf-editor");
+	expect("[data-role='omp.assistant'] .sf-md .md", sans, "the UI (sans) face");
+	expect("[data-role='omp.user'] .sf-md .md", sans, "the UI (sans) face");
+	expect("[data-role='omp.assistant'] .sf-md .md code", mono, "the terminal (mono) face");
+	expect("[data-role='omp.assistant'] .sf-md .md .code pre", mono, "the terminal (mono) face");
+	expect("[data-role='omp.editor'] .sf-editor", sans, "the UI (sans) face");
 }
 
 /** `main#panel>div.tn-stage>…` → the parent path, which `dump` reports for every element. */
@@ -286,9 +319,9 @@ async function selfTest() {
 	let failed = 0;
 	try {
 		const bad = join(tmpdir(), `tern-lint-bad-${process.pid}.css`);
-		writeFileSync(bad, `[data-role='pi.tasks'] { font-size: 8px; margin: 0 13px; }\n[data-role='pi.tasks']:has(.x) { color: red; }\n`);
+		writeFileSync(bad, `[data-role='pi.tasks'] { font-size: 8px; margin: 0 13px; }\n[data-role='pi.tasks'] [ { color: red; }\n.sf-main > [data-role='pi.tasks'] { color: red; }\n`);
 		const loaded = tern.ctl(`css lintselftest ${bad}`);
-		if (!(loaded.errors ?? []).length) { console.error("FAIL self-test: Tern accepted `:has()`"); failed++; }
+		if (!(loaded.errors ?? []).length) { console.error("FAIL self-test: Tern accepted an unparseable selector"); failed++; }
 		else console.log(`ok  self-test: engine rejects unsupported rules (${loaded.errors.length} errors)`);
 		const before = findings.length;
 		lintScale([{ name: "lintselftest", file: bad, css: readFileSync(bad, "utf8") }]);
@@ -374,6 +407,7 @@ for (const fixture of fixtures) {
 			tern.ctl("wait 500");
 			const measured = measure(tern.ctl, roles);
 			check(measured, where);
+			lintFonts(tern.ctl, where);
 			if (flag("--verbose")) {
 				for (const el of measured.elements.filter((e) => e.role)) {
 					console.log(`  ${el.role.padEnd(22)} ${JSON.stringify(el.rect.map((n) => Math.round(n))).padEnd(24)} ${el.fontSize ?? "?"}px  ${el.text.slice(0, 40)}`);

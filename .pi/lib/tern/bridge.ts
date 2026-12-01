@@ -20,7 +20,7 @@ import type { Model } from "@earendil-works/pi-ai";
 import { editingBanner, imageAttachments, MESSAGE_EDIT, MESSAGE_EDIT_CANCEL, MESSAGE_FOCUS, MESSAGE_RESEND, messageActionRow, messageItemFromNode, resolveUserEntry, userEntriesOf, type EditState, type UserEntry } from "./message-actions.ts";
 import { buildTreeModel, DEFAULT_TREE_FILTER, nextFilter, sessionTreePickerNode, TREE_FILTERS, type TreeFilter, type TreeModel, type TreeRow } from "./session-tree.ts";
 import { encodeTspBlob, projectTranscript, type TspMessage, type TspNode, type TspView, type TspWriter, TernInlineSurface } from "./tsp.ts";
-import { composerNodes, modelDisplayName, type GitFacts, type WorkFacts } from "./composer-view.ts";
+import { composerNodes, modelDisplayName, workingNodes, type GitFacts, type WorkFacts } from "./composer-view.ts";
 import { ARTIFACT_ANNOTATE, artifactFromNodeId, artifactNodes, previewFile, type ArtifactPreview } from "./artifact-previews.ts";
 import { ANNOTATE_ADD, ANNOTATE_CANCEL, ANNOTATE_CELL, ANNOTATE_NOTE_ID, ANNOTATE_PIN, ANNOTATE_REMOVE, ANNOTATE_SEND, addMark, annotateNodes, annotatePayload, annotatePng, annotateSession, annotateSheet, cellFromNodeId, cellPoint, editNote, nudgeCursor, pinFromNodeId, removeSelected, selectPin, type AnnotateSession } from "./annotate.ts";
 import { readMcpStatus, subscribeMcpStatus } from "../tools/mcp-status.ts";
@@ -29,7 +29,7 @@ import { McpController } from "./mcp-controller.ts";
 import { readMcpHost } from "./mcp-host.ts";
 import { mcpPanelNodes } from "./mcp-panel.ts";
 import { filterWork, workCounts, workInspectorNodes, type WorkFilter } from "./work-inspector.ts";
-import { gitDismissNode, readRepoStatus, startupBlob, startupNodes, trebolVersion, watchRepo, type RepoStatus } from "./startup-card.ts";
+import { gitDismissNode, ignoredTopLevel, readRepoStatus, startupBlob, startupNodes, trebolVersion, watchRepo, type RepoStatus } from "./startup-card.ts";
 import { commitIndex, discardPaths, readCommitDiff, readFileDiff, stagePaths, unstagePaths, type GitSection } from "./git-status.ts";
 import { PI_GIT_CSS, gitHelpNodes, gitPanelNodes, gitPanelRefs, type GitDiffMode, type GitPanelRef, type GitSidebarStyle } from "./git-panel.ts";
 import { contextDismissNode, contextPanelNodes, readContextBreakdown } from "./context-panel.ts";
@@ -153,6 +153,10 @@ interface Item {
 	turnFailed?: boolean;
 	// A visible custom message (goal, monitor, schedule wakeup) that started its own agent turn.
 	turnStart?: boolean;
+	/** Assistant reasoning, drawn as a native thought section (folded); timed while it streams. */
+	thinking?: string;
+	thinkingStartedAt?: number;
+	thinkingTook?: number;
 	// A native chart validated out of a custom message's `details.tsp` (auto-graph). Draws instead of its text.
 	chart?: TspNode;
 	// An assistant message that calls tools: its text is narration of the work, folded with the steps.
@@ -178,6 +182,20 @@ function messageText(message: unknown): string {
 	return content
 		.map((part) => (typeof part === "object" && part !== null && (part as { type?: unknown }).type === "text" ? String((part as { text?: unknown }).text ?? "") : ""))
 		.join("");
+}
+
+// The model's reasoning, as Pi stores it (`thinking` content parts). Redacted parts carry only an opaque
+// signature, so they add nothing a person can read.
+function messageThinking(message: unknown): string {
+	const content = typeof message === "object" && message !== null ? (message as { content?: unknown }).content : undefined;
+	if (!Array.isArray(content)) return "";
+	return content
+		.map((part) => {
+			const p = part as { type?: unknown; thinking?: unknown; redacted?: unknown } | null;
+			return p && p.type === "thinking" && p.redacted !== true && typeof p.thinking === "string" ? p.thinking : "";
+		})
+		.filter((t) => t.trim())
+		.join("\n\n");
 }
 
 function roleOf(message: unknown): Role {
@@ -412,7 +430,8 @@ export class TranscriptProjector {
 			const shown = transcriptEntry(message);
 			if (!shown) continue;
 			const chart = shown.turnStart ? chartNodeOf(message, `chart-${entry.id}`) : null;
-			this.#items.push({ id: entry.id, role: shown.role, text: messageText(message), ...(shown.turnStart ? { turnStart: true } : {}), ...(chart ? { chart } : {}), ...(toolCallsOf(message).length > 0 ? { callsTools: true } : {}) });
+			const thinking = shown.role === "assistant" ? messageThinking(message) : "";
+			this.#items.push({ id: entry.id, role: shown.role, text: messageText(message), ...(thinking ? { thinking } : {}), ...(shown.turnStart ? { turnStart: true } : {}), ...(chart ? { chart } : {}), ...(toolCallsOf(message).length > 0 ? { callsTools: true } : {}) });
 			if (isAbortedAssistant(message)) this.#markTurnAborted();
 			if (isFailedAssistant(message)) this.#markTurn("turnFailed");
 			// Persisted tool calls live in the assistant message; their results arrive later as toolResult entries.
@@ -487,7 +506,8 @@ export class TranscriptProjector {
 				}
 				const id = `m${++this.#seq}`;
 				const chart = shown.turnStart ? chartNodeOf(event.message, `chart-${id}`) : null;
-				const item: Item = { id, role, text: messageText(event.message), ...(shown.turnStart ? { turnStart: true } : {}), ...(chart ? { chart } : {}), ...(toolCallsOf(event.message).length > 0 ? { callsTools: true } : {}), ...(role === "assistant" ? { streaming: true } : {}) };
+				const thinking = role === "assistant" ? messageThinking(event.message) : "";
+				const item: Item = { id, role, text: messageText(event.message), ...(thinking ? { thinking } : {}), ...(shown.turnStart ? { turnStart: true } : {}), ...(chart ? { chart } : {}), ...(toolCallsOf(event.message).length > 0 ? { callsTools: true } : {}), ...(role === "assistant" ? { streaming: true } : {}) };
 				this.#items.push(item);
 				this.#current = item;
 				return true;
@@ -501,8 +521,20 @@ export class TranscriptProjector {
 				}
 				if (this.#current && delta?.type === "text_delta" && typeof delta.delta === "string") {
 					this.#current.text += delta.delta;
+					this.#settleThinking(this.#current);
 					return true;
 				}
+				// Reasoning streams into its own thought section, timed from its first token.
+				if (this.#current && delta?.type === "thinking_start") {
+					this.#current.thinkingStartedAt ??= Date.now();
+					return false;
+				}
+				if (this.#current && delta?.type === "thinking_delta" && typeof delta.delta === "string") {
+					this.#current.thinkingStartedAt ??= Date.now();
+					this.#current.thinking = (this.#current.thinking ?? "") + delta.delta;
+					return true;
+				}
+				if (this.#current && delta?.type === "thinking_end") return this.#settleThinking(this.#current);
 				return false;
 			}
 			case "message_end": {
@@ -511,6 +543,11 @@ export class TranscriptProjector {
 				const text = messageText(event.message);
 				const target = this.#current && this.#current.role === shown.role ? this.#current : null;
 				if (target && text) target.text = text;
+				if (target && shown.role === "assistant") {
+					const thinking = messageThinking(event.message);
+					if (thinking) target.thinking = thinking;
+					this.#settleThinking(target);
+				}
 				if (target && toolCallsOf(event.message).length > 0) target.callsTools = true;
 				if (target) delete target.streaming;
 				this.#current = null;
@@ -625,7 +662,7 @@ export class TranscriptProjector {
 		if (turns > TRANSCRIPT_TRIM_TURNS) this.#setWindowStart(turnStartBefore(this.#items, this.#items.length, TRANSCRIPT_WINDOW_TURNS));
 	}
 
-	nodes(outputExpanded = false, options: { currentTask?: CurrentTask; messageFocus?: string; editing?: string; busy?: boolean } = {}): TspNode[] {
+	nodes(outputExpanded = false, options: { currentTask?: CurrentTask; messageFocus?: string; editing?: string; busy?: boolean; cwd?: string } = {}): TspNode[] {
 		const out: TspNode[] = [];
 		this.#fitWindow();
 		if (this.#hiddenTurns > 0) {
@@ -669,20 +706,27 @@ export class TranscriptProjector {
 				const turnOpen = i === openGroup;
 				const key = groupId(segment.items);
 				const view = this.#groupViews.get(key);
-				const ctx = { tail: turnOpen ? tail : "", outputExpanded, turnOpen, view, currentTask: options.currentTask };
+				const ctx = { tail: turnOpen ? tail : "", outputExpanded, turnOpen, view, currentTask: options.currentTask, cwd: options.cwd };
 				// toolGroupNode labels the current task only in the live (running) group.
 				if (turnOpen || segment.items.some((item) => item.status === "running")) out.push(...toolGroupNode(segment.items, ctx));
-				else memo(`g:${key}`, segment.items, [outputExpanded, view], () => toolGroupNode(segment.items, ctx));
+				else memo(`g:${key}`, segment.items, [outputExpanded, view, options.cwd], () => toolGroupNode(segment.items, ctx));
 				return;
 			}
 			const { item } = segment;
 			// A message with no visible text (thinking or tool calls only) has nothing to show.
-			if (item.role === "assistant" && item.text.trim() === "") return;
+			if (item.role === "assistant" && item.text.trim() === "" && !item.thinking?.trim()) return;
 			const focused = options.messageFocus === item.id;
-			memo(`m:${item.id}`, [item], [options.editing === item.id, focused, focused && options.busy === true], () => messageNodes(item, options));
+			memo(`m:${item.id}`, [item], [options.editing === item.id, focused, focused && options.busy === true, options.cwd], () => messageNodes(item, options));
 		});
 		this.#segmentCache = cache;
 		return out;
+	}
+
+	/** Freezes a live thought's duration once the model moves on (an answer token, its end, or the message's). */
+	#settleThinking(item: Item): boolean {
+		if (item.thinkingStartedAt === undefined || item.thinkingTook !== undefined) return false;
+		item.thinkingTook = Math.max(0, Date.now() - item.thinkingStartedAt);
+		return true;
 	}
 
 	setGroupCollapsed(groupId: string, collapsed: boolean): void {
@@ -746,14 +790,49 @@ function sameItems(snapshots: readonly Item[], items: readonly Item[]): boolean 
 	return true;
 }
 
-function messageNodes(item: Item, options: { messageFocus?: string; editing?: string; busy?: boolean }): TspNode[] {
+// omp's thought section (`omp.thinking`, chatPart `thought` inside a reply): folded, its head a live Spindle with
+// "Thinking…" and a Tern-clocked timer while it streams, then "Thought for Ns". Tern chains consecutive finished
+// thoughts and applies the user's *Expand thoughts* setting; `chatPart` is only meaningful inside a reply.
+function thoughtNode(item: Item, inReply: boolean): TspNode | undefined {
+	const text = item.thinking?.trim();
+	if (!text) return undefined;
+	const id = `${item.id}-thought`;
+	const live = item.streaming === true && item.thinkingStartedAt !== undefined && item.thinkingTook === undefined;
+	const seconds = item.thinkingTook !== undefined ? Math.max(1, Math.round(item.thinkingTook / 1000)) : undefined;
+	const head: TspNode = live
+		? {
+			id: `${id}-head`, k: "row", p: { role: "omp.thinking.head", key: "head", gap: "sm", align: "center" },
+			c: [
+				{ id: `${id}-spin`, k: "spinner", p: { role: "omp.thinking.spin", style: "starburst" } },
+				{ id: `${id}-label`, k: "text", p: { spans: [{ t: "Thinking…", s: "muted" }], wrap: "none" } },
+				{ id: `${id}-age`, k: "elapsed", p: { age: Math.max(0, Date.now() - item.thinkingStartedAt!), format: "short" } },
+			],
+		}
+		: { id: `${id}-head`, k: "text", p: { role: "omp.thinking.head", key: "head", spans: [{ t: seconds !== undefined ? `Thought for ${seconds}s` : "Thought", s: "muted" }], wrap: "none" } };
+	return {
+		id, k: "section",
+		p: {
+			role: live ? "omp.thinking.live" : "omp.thinking", key: id, head: head.id, collapsible: true, collapsed: true,
+			...(inReply ? { chatPart: "thought" } : {}), ...(live ? { live: true } : {}),
+		},
+		c: [head, { id: `${id}-body`, k: "md", p: { text, stream: live } }],
+	};
+}
+
+function messageNodes(item: Item, options: { messageFocus?: string; editing?: string; busy?: boolean; cwd?: string }): TspNode[] {
 	// A visible custom notice (agent completed, goal, monitor, schedule) is one muted line, never a block.
 	if (item.turnStart) {
 		// Auto-graph's planned chart draws natively; its ASCII text is the fallback for renderers without Tern.
 		if (item.chart) return [item.chart];
 		return [{ id: `msg-${item.id}`, k: "text", p: { role: "tern.notice", tone: "muted", wrap: "none", truncate: "end", text: goalLine(item.text) } }];
 	}
-	const [node] = projectTranscript([{ id: item.id, role: item.role as Exclude<Role, "tool">, text: item.text, streaming: item.streaming }]);
+	const [node] = projectTranscript([{ id: item.id, role: item.role as Exclude<Role, "tool">, text: item.text, streaming: item.streaming, cwd: options.cwd }]);
+	if (node && item.role === "assistant") {
+		const thought = thoughtNode(item, true);
+		// A reply that is only reasoning so far has no answer body yet.
+		const body = item.text.trim() ? node.c ?? [] : [];
+		if (thought) node.c = [thought, ...body];
+	}
 	if (node && item.role === "user") {
 		// A click shows what you can do with it; a right-click offers the same.
 		node.p = { ...node.p, actions: { click: MESSAGE_FOCUS, menu: [MESSAGE_EDIT, MESSAGE_RESEND, "copy"] }, title: "Click to edit or resend", ...(options.editing === item.id ? { tone: "accent" } : {}) };
@@ -797,6 +876,8 @@ interface GroupContext {
 	turnOpen: boolean;
 	view: GroupView | undefined;
 	currentTask: CurrentTask | undefined;
+	/** The session's folder: Run on a shell fence in narration runs there. */
+	cwd?: string;
 }
 
 // The group's own clock: how long the turn has been working (live) or how long its steps took (settled).
@@ -834,19 +915,18 @@ function toolGroupNode(items: Item[], ctx: GroupContext): TspNode[] {
 	const took = live ? undefined : summary.durationMs;
 	if (live) {
 		const state = summary.active > 0 ? `${summary.active} running` : "working";
-		const line = headLabel ? `${state} · ${headLabel}` : state;
 		// The live header is the settled card's id, key and kind, so it keeps identity through streaming, expansion
 		// and settlement.
 		const card: TspNode = {
 			id, k: "tool",
 			p: {
-				role: "tern.work-live", key: id, name: "work", title: state, status: "running", text: line,
+				role: "tern.work-live", key: id, name: "proc", title: state, status: "running",
 				...(headLabel ? { target: headLabel, targetKind: "text" } : {}),
 				...(age !== undefined ? { age } : {}),
 				...(badges.length > 0 ? { badges } : {}),
 				frame: "card", collapsible: true, collapsed: minimized, meta: [steps],
 			},
-			c: workBody(id, items, ctx.currentTask, ctx.outputExpanded),
+			c: workBody(id, items, ctx.currentTask, ctx.outputExpanded, ctx.cwd),
 		};
 		// Only a minimized live group needs the narration tail; the head already names the current call.
 		const tailText = ctx.tail;
@@ -854,19 +934,19 @@ function toolGroupNode(items: Item[], ctx: GroupContext): TspNode[] {
 		return [card, ...tail];
 	}
 	// Narration whose tool calls never started (the turn ended first) is just what the agent said.
-	if (tools.length === 0) return items.filter((item) => item.text.trim()).flatMap((item) => projectTranscript([{ id: item.id, role: "assistant", text: item.text, streaming: item.streaming }]));
+	if (tools.length === 0) return items.filter((item) => item.text.trim() || item.thinking?.trim()).flatMap((item) => messageNodes(item, { cwd: ctx.cwd }));
 	const status = summary.status === "done" ? "done" : summary.status === "failed" ? "error" : "cancelled";
 	return [{
 		id, k: "tool",
 		p: {
-			role: "tern.work", key: id, name: "work", title: SETTLED_LABEL[summary.status], status,
+			role: "tern.work", key: id, name: "proc", title: SETTLED_LABEL[summary.status], status,
 			...(headLabel ? { target: headLabel, targetKind: "text" } : {}),
 			...(took !== undefined ? { took } : {}),
 			...(badges.length > 0 ? { badges } : {}),
 			frame: "card", collapsible: true, collapsed: minimized,
 			meta: [steps],
 		},
-		c: workBody(id, items, undefined, ctx.outputExpanded),
+		c: workBody(id, items, undefined, ctx.outputExpanded, ctx.cwd),
 	}];
 }
 
@@ -876,7 +956,12 @@ const textNode = (id: string, role: string, text: string, tone: string, extra: R
 // place, then a single quiet Inspect action (the overlay already owns All/Active/Failed and search).
 // One `col` wrapper also keeps Tern from drawing its kind-change hairline between a step and its neighbours, so
 // the tree reads by indentation alone.
-function workBody(groupId: string, items: readonly Item[], currentTask: CurrentTask | undefined, outputExpanded: boolean): TspNode[] {
+// Run on a shell fence in model text runs in the session's folder, never the pane's (they differ after a cd).
+function runIn(cwd: string | undefined): { cwd?: string } {
+	return cwd ? { cwd } : {};
+}
+
+function workBody(groupId: string, items: readonly Item[], currentTask: CurrentTask | undefined, outputExpanded: boolean, cwd?: string): TspNode[] {
 	const children: TspNode[] = [];
 	if (currentTask) children.push(textNode(`${groupId}-focus`, "tern.work-focus", currentTaskLine(currentTask), "accent"));
 	for (const item of items) {
@@ -884,7 +969,9 @@ function workBody(groupId: string, items: readonly Item[], currentTask: CurrentT
 			children.push(toolRow(item, outputExpanded));
 			continue;
 		}
-		if (item.text.trim()) children.push({ id: `${item.id}-note`, k: "md", p: { role: "tern.work-note", text: item.text, stream: item.streaming === true } });
+		const thought = thoughtNode(item, false);
+		if (thought) children.push(thought);
+		if (item.text.trim()) children.push({ id: `${item.id}-note`, k: "md", p: { role: "tern.work-note", text: item.text, stream: item.streaming === true, ...runIn(cwd) } });
 	}
 	children.push({
 		id: `${groupId}-inspect`, k: "text",
@@ -905,6 +992,16 @@ function toolNode(item: Item, outputExpanded: boolean): TspNode {
 }
 
 // Any tool without a dedicated view: a head from `stepHead` and its own output as the body.
+// A step's clock: `age` only once the call has really started (Tern then ticks it itself), `took` once settled.
+// While arguments still stream there is no start time, and sending `age: 0` would restart the timer per update.
+// How long after startup the card's recursive file watchers are created (see #watchRepo).
+const REPO_WATCH_DELAY_MS = 2_000;
+
+function stepTiming(item: Item, running: boolean): { age?: number; took?: number } {
+	if (running) return item.startedAt === undefined ? {} : { age: Date.now() - item.startedAt };
+	return { took: item.took ?? 0 };
+}
+
 function genericToolNode(item: Item, status: "running" | "done" | "error" | "cancelled", outputExpanded: boolean): TspNode {
 	const head = stepHead(item.name, item.args);
 	const running = status === "running";
@@ -1028,13 +1125,13 @@ function taskManageToolNode(item: Item, status: "running" | "done" | "error" | "
 			...(failed ? { note: taskErrorText(result?.error) } : {}),
 		};
 	});
-	const elapsed = status === "running" ? Date.now() - (item.startedAt ?? Date.now()) : item.took ?? 0;
+	const timing = stepTiming(item, status === "running");
 	return {
 		id: item.id, k: "tool",
 		p: {
 			role: "tasks.call", name: "todo", title: "Tasks", status, frame: "inline", collapsible: true, collapsed: false,
 			target: `${ops.length} op${ops.length === 1 ? "" : "s"}`, targetKind: "text",
-			...(status === "running" ? { age: elapsed } : { took: elapsed }),
+			...timing,
 		},
 		c: [{ id: `${item.id}-body`, k: "col", p: { role: "tasks.body", gap: "none" }, c: [
 			{
@@ -1062,7 +1159,7 @@ function bashToolNode(item: Item, status: "running" | "done" | "error" | "cancel
 	// With a description (or a caller name) the label is intent, so the exact command belongs in the body. Without
 	// one the label is the command; repeat it only when the label could not carry it whole.
 	const needsCommandBody = description !== "" || name !== "" || flat !== command.trim() || flat.length > 400;
-	const elapsed = status === "running" ? Date.now() - (item.startedAt ?? Date.now()) : item.took ?? 0;
+	const timing = stepTiming(item, status === "running");
 	const output = item.output?.trim() ? item.output : undefined;
 	const body: TspNode[] = [
 		...(needsCommandBody ? [{ id: `${item.id}-cmd`, k: "code", p: { role: "omp.tool.bash.command", lang: "bash", wrap: true, text: command.trimEnd() } }] : []),
@@ -1077,7 +1174,7 @@ function bashToolNode(item: Item, status: "running" | "done" | "error" | "cancel
 			command, status, frame: "inline",
 			collapsible: body.length > 0,
 			collapsed: body.length > 0 && status !== "running" && !outputExpanded,
-			...(status === "running" ? { age: elapsed } : { took: elapsed }),
+			...timing,
 			...(item.exit !== undefined ? { exit: item.exit } : {}),
 			...(item.timedOut ? { note: "timed out" } : {}),
 		},
@@ -1098,7 +1195,7 @@ function patchToolNode(item: Item, status: "running" | "done" | "error" | "cance
 	const shown = files.slice(0, MAX_PATCH_FILES_SHOWN).join(", ");
 	const more = files.length > MAX_PATCH_FILES_SHOWN ? ` +${files.length - MAX_PATCH_FILES_SHOWN} more` : "";
 	const stats = patchStats(sections);
-	const elapsed = status === "running" ? Date.now() - (item.startedAt ?? Date.now()) : item.took ?? 0;
+	const timing = stepTiming(item, status === "running");
 	return {
 		id: item.id,
 		k: "tool",
@@ -1113,7 +1210,7 @@ function patchToolNode(item: Item, status: "running" | "done" | "error" | "cance
 			frame: "inline",
 			collapsible: true,
 			collapsed: status !== "running" && !outputExpanded,
-			...(status === "running" ? { age: elapsed } : { took: elapsed }),
+			...timing,
 			...(item.exit !== undefined ? { exit: item.exit } : {}),
 			...(item.timedOut ? { note: "timed out" } : {}),
 		},
@@ -1130,6 +1227,13 @@ export interface BridgeOptions {
 	surfaceId: string;
 	credits?: number;
 	apc?: number;
+	/**
+	 * A surface the runner already opened and painted (the startup skeleton, drawn before Pi loaded). The bridge
+	 * adopts it, so its first frame diffs against what Tern already shows instead of reopening the pane.
+	 */
+	surface?: TernInlineSurface;
+	/** Blob ids the runner already sent on that surface (the logo), so they are not sent twice. */
+	sentBlobs?: readonly string[];
 	onClose?: () => void;
 	// Observes every Pi session event before projection (run.ts records them when PI_TERN_EVENT_LOG is set).
 	onEvent?: (event: PiEventLike) => void;
@@ -1270,6 +1374,9 @@ export class PiTernBridge {
 	#busy = false;
 	// Wall time of the turn now running, for the composer's own clock; undefined while idle.
 	#turnStartedAt: number | undefined;
+	readonly #sentBlobs: ReadonlySet<string>;
+	#repoWatchArmed = false;
+	#workingAge: { turn: number; age: number } | undefined;
 	#closed = false;
 	readonly #editor = new DraftEditor();
 	#queuedSteering: string[] = [];
@@ -1347,7 +1454,8 @@ export class PiTernBridge {
 				return path;
 			},
 		};
-		this.#surface = new TernInlineSurface(options.write, options.surfaceId, options.credits, options.apc);
+		this.#surface = options.surface ?? new TernInlineSurface(options.write, options.surfaceId, options.credits, options.apc);
+		this.#sentBlobs = new Set(options.sentBlobs ?? []);
 		this.#onClose = options.onClose;
 		this.#onEventTap = options.onEvent;
 		this.#onRenderTap = options.onRender;
@@ -1681,7 +1789,7 @@ export class PiTernBridge {
 		// first frame it draws, not after some later feature registers a sheet (ask-style.ts).
 		this.#surface.stylesheet("ask", PI_ASK_CSS);
 		// The blob precedes any frame that references it, as with artifact previews.
-		for (const chunk of encodeTspBlob(this.#logo.id, this.#logo.mime, this.#logo.base64)) this.#write(chunk);
+		if (!this.#sentBlobs.has(this.#logo.id)) for (const chunk of encodeTspBlob(this.#logo.id, this.#logo.mime, this.#logo.base64)) this.#write(chunk);
 		this.#loadRepo();
 		// A runner that reopened an existing session starts on a persisted branch: seed the transcript
 		// before the first frame, or a resumed pane would come back with an empty main region. A fresh
@@ -1780,8 +1888,31 @@ export class PiTernBridge {
 
 	// OMP's composer (composer-view.ts) fed by Pi: context window and compaction point, model, thinking
 	// level, git status of Pi's cwd, session cost. OMP's tok/s, focus crumbs and shell mode have no Pi source.
+	/**
+	 * The Spindle working row while a turn runs. Its `age` is taken once per appearance and then re-sent
+	 * unchanged, so Tern keeps counting and a keystroke never produces a `set` that restarts the clock.
+	 */
+	#workingRow(): TspNode[] {
+		if (!this.#busy) {
+			this.#workingAge = undefined;
+			return [];
+		}
+		if (this.#turnStartedAt !== undefined && this.#workingAge?.turn !== this.#turnStartedAt) {
+			this.#workingAge = { turn: this.#turnStartedAt, age: Math.max(0, Date.now() - this.#turnStartedAt) };
+		}
+		return workingNodes({ turnAgeMs: this.#workingAge?.age, shimmer: this.#kinds.includes("shimmer") });
+	}
+
+	/** The git sheet replaces the dock; the working row's clock is re-seeded when the dock comes back. */
+	#dockHidden(): TspNode[] {
+		this.#workingAge = undefined;
+		return [];
+	}
+
 	#dock(): TspNode[] {
 		// An open ask or /btw flow takes over the input slot: its inline card replaces the composer.
+		// The working row leaves the tree with the composer, so its clock is re-seeded when it comes back.
+		if (this.#annotate || this.#dialog?.active || this.#btw?.active) this.#workingAge = undefined;
 		if (this.#annotate) return annotateNodes(this.#annotate);
 		if (this.#dialog?.active) return this.#dialog.nodes(this.#columns);
 		if (this.#btw?.active) return this.#btw.nodes();
@@ -1795,15 +1926,14 @@ export class PiTernBridge {
 		const compactAt = window !== undefined ? compactionPercent(this.#session, window) : undefined;
 		const typed = (text: string) => this.#queuedTyped.get(text) ?? text;
 		const queue = queueNodes(queueGroups(this.#queuedSteering.map(typed), this.#queuedFollowUp.map(typed)));
-		return [...queue, ...this.#ui.widgetNodes("aboveEditor"), ...composerNodes({
+		// omp's dock order: widgets above, the working row, the queue, then the composer.
+		return [...this.#ui.widgetNodes("aboveEditor"), ...this.#workingRow(), ...queue, ...composerNodes({
 			draft: this.#draft,
 			cursor: this.#editor.cursor,
 			anchor: this.#editor.anchor,
 			sendable: this.#composerSendable(),
 			ghost: this.#complete.ghost,
 			busy: this.#busy,
-			// Tern counts this on from the value it receives, so the turn clock needs no frame per second.
-			...(this.#busy && this.#turnStartedAt !== undefined ? { turnAgeMs: Math.max(0, Date.now() - this.#turnStartedAt) } : {}),
 			queuedFollowUp: this.#queuedFollowUp.length,
 			context: window !== undefined ? { tokens, window, ...(compactAt !== undefined ? { compactAt } : {}) } : undefined,
 			model: modelDisplayName(this.#session.model) ?? this.#model,
@@ -1848,12 +1978,13 @@ export class PiTernBridge {
 		void readRepoStatus(cwd).then((repo) => {
 			this.#repoLoading = false;
 			if (this.#closed) return;
-			this.#watchRepo(repo);
+			// Paint first: setting up the watchers walks the worktree and used to hold the filled card ~135 ms.
 			if (JSON.stringify(repo) !== JSON.stringify(this.#repo)) {
 				this.#repo = repo;
 				if (this.#gitView?.mode === "diff") void this.#showGitDiff(this.#gitView.ref.section, this.#gitView.ref.entry.path);
 				this.#render();
 			}
+			this.#watchRepo(repo);
 			if (this.#repoDirty) {
 				this.#repoDirty = false;
 				this.#loadRepo();
@@ -1865,8 +1996,22 @@ export class PiTernBridge {
 		const key = repo.git ? `${repo.root}|${repo.gitDir ?? ""}` : "";
 		if (key === this.#repoWatchKey) return;
 		this.#repoWatch?.();
-		this.#repoWatch = repo.git ? watchRepo(repo.root, repo.gitDir, () => this.#loadRepo()) : undefined;
+		this.#repoWatch = undefined;
 		this.#repoWatchKey = key;
+		if (!repo.git) return;
+		// Off the startup path, and without the trees git ignores: creating the recursive watchers holds the event
+		// loop ~130 ms, which landed in the middle of the session_start handlers. A newer repo (or close) wins. A
+		// change in the first seconds is still caught by the next watch-triggered or periodic git read.
+		const arm = () => void ignoredTopLevel(repo.root).then((ignored) => {
+			if (this.#closed || this.#repoWatchKey !== key || this.#repoWatch) return;
+			this.#repoWatch = watchRepo(repo.root, repo.gitDir, () => this.#loadRepo(), ignored);
+			// Whatever changed before the watchers existed.
+			this.#loadRepo();
+		});
+		const first = this.#repoWatchArmed === false;
+		this.#repoWatchArmed = true;
+		if (first) setTimeout(arm, REPO_WATCH_DELAY_MS).unref?.();
+		else arm();
 	}
 
 	// The status overlay: a list of changed files, then one file's diff. Clicks carry indexes into the list last rendered.
@@ -2461,10 +2606,10 @@ export class PiTernBridge {
 		}
 		const gitFocus = this.#gitView && this.#gitFocus ? (this.#gitFocus === "summary" ? "git-summary" : "git-body-field") : undefined;
 		const focus = this.#ui.focusId ?? (this.#workViewId !== undefined ? "bg-search" : undefined) ?? (this.#stepInspector ? "work-inspector-search" : undefined) ?? (this.#mcpManager.open ? this.#mcpManager.focusId : undefined) ?? gitFocus ?? (this.#treePickerOpen ? "session-tree-picker" : this.#modelPickerOpen ? "model-picker-sheet" : "composer");
-		const transcript = this.#projector.nodes(this.#toolOutputExpanded, { currentTask: this.#currentTask(), messageFocus: this.#messageFocus, editing: this.#editing?.itemId, busy: this.#busy });
+		const transcript = this.#projector.nodes(this.#toolOutputExpanded, { currentTask: this.#currentTask(), messageFocus: this.#messageFocus, editing: this.#editing?.itemId, busy: this.#busy, cwd: this.#session.sessionManager?.getCwd?.() });
 		// The git sheet replaces the composer, as OMP's fullscreen git app does; hiding the dock also gives the
 		// full sheet the whole pane instead of leaving the composer under it.
-		this.#surface.render([...startupNodes(this.#logo, this.#version, this.#repo, readMcpStatus(this.#session.sessionManager?.getSessionId?.() as string | undefined)), ...transcript, ...this.#transcriptTasks()], this.#gitView ? [] : this.#dock(), focus, this.#layer(), this.#workReveal ?? this.#complete.selectedId);
+		this.#surface.render([...startupNodes(this.#logo, this.#version, this.#repo, readMcpStatus(this.#session.sessionManager?.getSessionId?.() as string | undefined)), ...transcript, ...this.#transcriptTasks()], this.#gitView ? this.#dockHidden() : this.#dock(), focus, this.#layer(), this.#workReveal ?? this.#complete.selectedId);
 		this.#workReveal = undefined;
 		try { this.#onRenderTap?.(transcript, this.#trigger, this.#busy); } catch { /* tracing never affects the UI */ }
 	}

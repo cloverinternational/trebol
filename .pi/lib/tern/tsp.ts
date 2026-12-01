@@ -346,9 +346,14 @@ export class TernInlineSurface {
 		this.#apc = apc;
 	}
 
+	/**
+	 * Opens the pane as omp's chat surface: `role: "omp.session"` implies `chat: true`, so Tern draws the user's
+	 * chat style (Reader / Spine / Console) — sans prose, mono code, the reader column, the floating composer and
+	 * its intro — and treats the pane as an agent (prompt marks, `cx.agents`). This is exactly what omp sends.
+	 */
 	open(title?: string): void {
 		if (this.#opened) return;
-		this.#write(encodeTsp("o", { id: this.#id, mode: "inline", ...(title ? { title } : {}) }));
+		this.#write(encodeTsp("o", { id: this.#id, mode: "inline", role: "omp.session", ...(title ? { title } : {}) }));
 		this.#opened = true;
 	}
 
@@ -420,18 +425,22 @@ export interface TranscriptMessage {
 	role: "user" | "assistant" | "system";
 	text: string;
 	streaming?: boolean;
+	/** The session's folder: Run on a shell fence in a reply runs there instead of the pane's folder. */
+	cwd?: string;
 }
 
+// omp's message roles, so Tern's chat skin draws them: `omp.user` (chatPart prompt) is the user's bubble and a
+// scrollbar mark, `omp.assistant` (chatPart reply) is the plain answer Carly and `cx.agents` read.
 export function projectTranscript(messages: TranscriptMessage[]): TspNode[] {
 	return messages.map((m) => {
 		const id = `msg-${m.id}`;
 		if (m.role === "user") return {
-			id, k: "card", p: { role: "pi.user", tone: "user" },
+			id, k: "card", p: { role: "omp.user", tone: "user" },
 			c: [{ id: `${id}.body`, k: "md", p: { text: m.text } }],
 		};
 		if (m.role === "assistant") return {
-			id, k: "col", p: { role: "pi.assistant" },
-			c: [{ id: `${id}.body`, k: "md", p: { text: m.text, stream: m.streaming === true } }],
+			id, k: "col", p: { role: "omp.assistant" },
+			c: [{ id: `${id}.body`, k: "md", p: { text: m.text, stream: m.streaming === true, ...(m.cwd ? { cwd: m.cwd } : {}) } }],
 		};
 		return { id, k: "md", p: { text: m.text } };
 	});

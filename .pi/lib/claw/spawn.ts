@@ -22,10 +22,12 @@ import { buildUpgradePrompt } from "./upgrade-prompt.ts";
 export const MAX_INTENT_ATTEMPTS = 5;
 export const RECONCILE_MS = 15_000;
 export const HOJA_START_STATE = "In Progress";
-export type ClawHoja = Pick<HojaClient, "resolve" | "createIssue" | "readIssue" | "findIssueByMarker" | "comment" | "setState">;
-/** `planLaunch` decides how the worker loads extensions; absent means Pi's own package discovery. */
+export type ClawHoja = Pick<HojaClient, "resolve" | "createIssue" | "readIssue" | "findIssueByMarker" | "findIssueByIdentifier" | "comment" | "setState">;
+/** `planLaunch` decides how the worker loads extensions; absent means Pi's own package discovery.
+ *  `hoja` absent means this daemon has no board configured: runs started without a project are local, and a request
+ *  that names a project or a parent is refused before anything is written (see `startRun`). */
 export type LaunchDeps = {
-	store: ClawStore; hoja: ClawHoja; tern: TernExec; workspace: string; now?: () => Date;
+	store: ClawStore; hoja?: ClawHoja; tern: TernExec; workspace: string; now?: () => Date;
 	planLaunch?: (cwd: string) => LaunchPlan;
 	/** The launch gate. Defaults to the real extension-source check; tests inject a scripted one. */
 	preflight?: Preflight;
@@ -66,7 +68,7 @@ export function defaultLabel(task: string, cwd: string, workspace: string): stri
 }
 
 export function taskFile(run: Run): string {
-	const h = run.hoja ?? { identifier: "(pending)", teamKey: "?", project: run.project, assignee: run.assignee ?? "?" };
+	const h = run.hoja;
 	// The always-on goal is stated here so the worker can read the exact condition it is judged against. It is never
 	// part of the launch prompt (a positional prompt beginning with "/" is dispatched as a command, not as a turn).
 	const goal = run.goal && run.goal.status !== "unavailable" ? `
@@ -80,11 +82,19 @@ The loop continues while the judge answers NOT_MET; it ends on MET, on IMPOSSIBL
 (which clears the goal first, so no further judge call happens). You cannot remove the goal. If the task needs more than
 the criteria above, widen it with the \`claw_goal\` tool — widening only adds criteria.
 ` : "";
+	// A board-backed run names its issue and forbids moving it to Done. A local run says the opposite of both, because
+	// there is no issue to name: its record is the store, and inventing an identifier here would send a worker looking
+	// for an issue that does not exist.
+	const identity = h
+		? `Your Hoja issue is **${h.identifier}** (team ${h.teamKey}, project "${h.project}", assignee ${h.assignee}).
+Do not start other workers, triggers or schedules. You are a depth-1 worker: Agent, Delegate, BackgroundTask and claw_spawn are blocked. You may use Subagent for in-session sub-agents.
+Never move ${h.identifier} to Done; a human decides that.`
+		: `This run has no Hoja issue: its record is the Claw store and this task file. Nobody will move an issue for it,
+so your \`claw_finish\` report is the only result anyone reads.
+Do not start other workers, triggers or schedules. You are a depth-1 worker: Agent, Delegate, BackgroundTask and claw_spawn are blocked. You may use Subagent for in-session sub-agents.`;
 	return `# Claw worker — run ${run.id}
 
-You are a worker started by the Claw orchestrator. Your Hoja issue is **${h.identifier}** (team ${h.teamKey}, project "${h.project}", assignee ${h.assignee}).
-Do not start other workers, triggers or schedules. You are a depth-1 worker: agent-spawning tools are blocked.
-Never move ${h.identifier} to Done; a human decides that.
+You are a worker started by the Claw orchestrator. ${identity}
 
 ## Task
 
@@ -110,16 +120,29 @@ When the work is finished, call the \`claw_finish\` tool exactly once:
 - \`outcome\`: "completed" only when the task is done and verified; "failed" when it cannot be done; "needs_user" when you need a decision.
 - \`summary\`: what you did and what remains.
 - \`evidence\`: concrete references (commands run and their results, files changed, URLs, identifiers). Required for "completed".
+- Call it on its own: \`claw_finish\` must be the only tool call in its turn. A finish sent in the same message as
+  another tool is refused and records nothing, because the report would race the work it describes.
 
 Ending a turn without calling \`claw_finish\` is reported to the orchestrator as idle, not as done.
 `;
+}
+
+/** The worker-facing instruction that says HOW to open its task file.
+ *
+ *  It names the shell, not `Read`: in this harness `Read` is the artifact viewer (`readArtifact` in
+ *  `.pi/lib/tools/swarm-read-image.ts`, registered by `extensions/swarm-fs-tools`), which accepts only images, SVG and
+ *  PDF and answers a Markdown path with an ERROR telling the caller to use `sed`/`rg`. Instruction and tool had drifted
+ *  apart, so a worker's first action failed and cost a turn. Exported so the launch prompt, the tests and the e2e
+ *  harness all read the same line and cannot drift again. */
+export function taskInstruction(taskPath: string): string {
+	return `Your Claw task file is plain Markdown at ${taskPath}. Read it with the shell (for example \`sed -n '1,400p' ${taskPath}\`) and execute it in full.`;
 }
 
 /** A worker's first user turn. By default it is byte-identical to what `/upgrade <instruction>` sends, built from the
  *  same template rather than the slash command: a positional prompt starting with "/" is dispatched as a command, which
  *  only works when the worker happened to load the upgrade extension. `upgrade: false` on the run sends the plain line. */
 export function launchPrompt(run: Pick<Run, "upgrade">, taskPath: string): string {
-	const instruction = `Read and execute your Claw task file in full: ${taskPath}`;
+	const instruction = taskInstruction(taskPath);
 	return run.upgrade === false ? instruction : buildUpgradePrompt(instruction)!;
 }
 
@@ -128,9 +151,10 @@ export function issueDescription(run: Run, mark: string): string {
 }
 
 /** Verifies the issue as the server stored it, not as the request described it. */
-export function verifyIssue(view: IssueView, resolved: Resolved, mark: string): void {
+export function verifyIssue(view: IssueView, resolved: Resolved, mark: string, parentId?: string): void {
 	const problems: string[] = [];
 	if (view.teamId !== resolved.teamId) problems.push("team");
+	if (parentId && view.parentId !== parentId) problems.push(`parent (expected ${parentId}, found ${view.parentId ?? "none"})`);
 	if (view.projectId !== resolved.projectId) problems.push("project");
 	if (view.assigneeId !== resolved.assigneeId) problems.push("assignee");
 	if (!view.description.includes(mark)) problems.push("run marker");
@@ -184,12 +208,29 @@ export async function startRun(input: SpawnInput, deps: LaunchDeps, key: { reque
 	if (prior) return prior;
 	const task = input.task?.trim();
 	if (!task) throw new Error("task is required");
-	if (!input.project?.trim()) throw new Error("project is required (Hoja project name; it decides the team)");
+	// A project names a Hoja board and decides the team. Omitting it is not a missing argument: it is the explicit way
+	// to say "this run has no issue", so a machine with no Hoja at all can still run Claw. The converse is refused at
+	// the same point: naming a project (or a parent, which is a sub-issue) on a daemon with no board is a request we
+	// cannot honour, and it fails before a run record exists rather than after.
+	const project = input.project?.trim();
+	const parentRef = input.parent?.trim();
+	if (parentRef && !project) throw new Error("a parent needs a project: a sub-issue is filed on a Hoja board, so pass the project too");
+	if ((project || parentRef) && !deps.hoja) {
+		throw new Error(`Hoja is not configured (set HOJA_API_URL and HOJA_TOKEN, e.g. https://workspace.hoja.work/graphql), so project "${project ?? parentRef}" cannot be resolved. Omit project to start a local run, whose record is the Claw store; nothing was created.`);
+	}
 	const cwd = input.cwd ? (isAbsolute(input.cwd) ? input.cwd : resolve(deps.workspace, input.cwd)) : deps.workspace;
 	const label = tabLabel(input.label ?? defaultLabel(task, cwd, deps.workspace));
 	const { provider, model } = workerModel(input);
 	// Validation only: no run and no side effect exists yet if this throws.
-	await deps.hoja.resolve(input.project, input.assignee);
+	const target = project && deps.hoja ? await deps.hoja.resolve(project, input.assignee) : undefined;
+	// The parent is looked up before any write: a missing or foreign-team parent refuses the spawn with nothing created.
+	let parent: Run["parent"];
+	if (parentRef && deps.hoja && target) {
+		const found = await deps.hoja.findIssueByIdentifier(parentRef);
+		if (!found) throw new Error(`parent issue ${parentRef} not found; nothing was created`);
+		if (found.teamId !== target.teamId) throw new Error(`parent issue ${found.identifier} is in another team than project "${target.project}"; nothing was created`);
+		parent = { id: found.id, identifier: found.identifier };
+	}
 	// Explicitly asked to stay open: such a run's worker tab is never auto-closed on a terminal state (see supervisor.ts),
 	// so a human can keep working in it. Recorded on the run, so it survives a daemon restart; absent means close as before.
 	const keepOpen = input.keepOpen === true;
@@ -200,10 +241,12 @@ export async function startRun(input: SpawnInput, deps: LaunchDeps, key: { reque
 	const id = key.requestId ? runIdFor(key.requestId) : deps.store.newId("run");
 	const run: Run = {
 		id, label, task, cwd, status: "launching", phase: "intent", createdAt: at, updatedAt: at,
-		project: input.project.trim(), requestedAssignee: input.assignee ?? "me", provider, model,
+		project: project ?? "", requestedAssignee: input.assignee ?? "me", provider, model,
 		requestId: key.requestId, fireKey: key.fireKey, trigger: key.trigger, deadline: key.deadline,
+		parent,
 		eventsOffset: 0, settles: 0, attempts: 0, outbox: [], seen: [], source,
 	};
+	if (!project) run.noIssue = true;
 	// Always on: the goal is derived and recorded before any side effect, so it is auditable even if the launch fails.
 	run.goal = startGoal(id, task, at);
 	if (keepOpen) run.keepOpen = true;
@@ -232,12 +275,26 @@ async function locateTab(run: Run, tern: TernExec): Promise<string> {
 /** intent: the only way to reach the Hoja create. The phase is persisted before the request leaves. */
 async function dispatchCreate(run: Run, deps: LaunchDeps): Promise<Run> {
 	const { store, hoja } = deps;
-	if (pastDeadline(run, deps)) return failRun(run, deps, "request expired before dispatch; not started (no Hoja issue was created)");
+	const created = hoja ? "no Hoja issue was created" : "nothing was created";
+	if (pastDeadline(run, deps)) return failRun(run, deps, `request expired before dispatch; not started (${created})`);
 	// Before the read-only marker lookup and the create: a missing mandatory executable is deterministic, so retrying or
 	// committing an issue cannot help. Failing here is what keeps a run from leaving an issue nobody can work.
-	const tools = await (deps.prereqs?.() ?? Promise.resolve({ ok: true })).catch(() => ({ ok: true }));
+	const tools: { ok: boolean; error?: string } = await (deps.prereqs?.() ?? Promise.resolve({ ok: true })).catch(() => ({ ok: true }));
 	if (!tools.ok) {
-		return failRun(run, deps, `launch prerequisites are not met, so no Hoja issue was created: ${tools.error ?? "unknown"}. Install the missing tool, then spawn again`);
+		return failRun(run, deps, `launch prerequisites are not met, so ${created}: ${tools.error ?? "unknown"}. Install the missing tool, then spawn again`);
+	}
+	// No issue to create: either this run was started without a project (`noIssue`), or it predates that flag and has no
+	// project at all. Nothing to create, adopt or verify, so the run's own record and task file are the launch
+	// checkpoint, written here so a crash between this point and the tab recovers exactly like an issue-backed run.
+	if (run.noIssue || !run.project) return prepareLocalRun(run, deps);
+	// A board-backed run whose daemon lost its board (a restart without the credentials, or a config that was removed).
+	// It is NOT converted into a local run: the issue may already exist, and silently changing where this run reports
+	// would be worse than waiting. It stays in intent, says why, and is retried once the board is back.
+	if (!hoja) {
+		run.error = "Hoja is not configured in this daemon, so this run's issue cannot be created; set HOJA_API_URL/HOJA_TOKEN, or cancel the run";
+		run.reconcileAt = new Date(now(deps).getTime() + RECONCILE_MS).toISOString();
+		store.saveRun(run);
+		return run;
 	}
 	let resolved: Resolved;
 	try {
@@ -277,7 +334,7 @@ async function dispatchCreate(run: Run, deps: LaunchDeps): Promise<Run> {
 	store.saveRun(run);
 	let ref: IssueRef;
 	try {
-		ref = await hoja.createIssue(resolved, `[claw] ${run.label}: ${run.task.split("\n")[0].slice(0, 140)}`, issueDescription(run, mark), HOJA_START_STATE);
+		ref = await hoja.createIssue(resolved, `[claw] ${run.label}: ${run.task.split("\n")[0].slice(0, 140)}`, issueDescription(run, mark), HOJA_START_STATE, run.parent ? { parentId: run.parent.id } : {});
 	} catch (error) {
 		if (!isAmbiguous(error)) return failRun(run, deps, `Hoja rejected the create; nothing was committed: ${(error as Error).message}`);
 		run.reconcileAt = now(deps).toISOString();
@@ -290,9 +347,36 @@ async function dispatchCreate(run: Run, deps: LaunchDeps): Promise<Run> {
 	return reconcileCreate(run, deps);
 }
 
+/** intent → issue_created without a board. `issue_created` is the "ready to launch" checkpoint: for an issue-backed
+ *  run the issue has been verified on read-back; for a local run the only things that must exist are its own record,
+ *  its task file and its goal spec, and all three are written before the tab. `noIssue` says which kind this is, so
+ *  nothing downstream mistakes an absent `hoja` for a create whose outcome is unknown. */
+function prepareLocalRun(run: Run, deps: LaunchDeps): Run {
+	const { store } = deps;
+	run.noIssue = true;
+	run.hoja = undefined;
+	run.target = undefined;
+	run.phase = "issue_created";
+	run.error = undefined;
+	run.reconcileAt = undefined;
+	store.saveRun(run);
+	writeFileSync(store.taskPath(run.id), taskFile(run));
+	const spec = run.goal ? goalSpecOf(run.id, run.goal) : undefined;
+	if (spec) store.writeGoalSpec(spec);
+	return run;
+}
+
 /** create_dispatched: find the issue by id (if known) or by marker, verify it, and only then move on. Never creates. */
 async function reconcileCreate(run: Run, deps: LaunchDeps): Promise<Run> {
 	const { store, hoja } = deps;
+	// A board-backed create whose board is no longer configured: keep the run and its intent rather than failing it.
+	// A late commit may exist, and the configuration may come back; failing would turn "unknown" into "nothing there".
+	if (!hoja) {
+		run.error = "Hoja is not configured in this daemon, so this run's issue cannot be reconciled; set HOJA_API_URL/HOJA_TOKEN";
+		run.reconcileAt = new Date(now(deps).getTime() + RECONCILE_MS).toISOString();
+		store.saveRun(run);
+		return run;
+	}
 	if (!run.target) return failRun(run, deps, "internal: create dispatched without a resolved target");
 	const mark = runMarker(run.id);
 	const retryLater = () => {
@@ -319,7 +403,7 @@ async function reconcileCreate(run: Run, deps: LaunchDeps): Promise<Run> {
 		return retryLater();
 	}
 	try {
-		verifyIssue(view, run.target, mark);
+		verifyIssue(view, run.target, mark, run.parent?.id);
 	} catch (error) {
 		return failRun(run, deps, `${(error as Error).message}; issue ${ref.identifier} exists and was not launched`);
 	}
@@ -352,7 +436,9 @@ export async function continueRun(run: Run, deps: LaunchDeps): Promise<Run> {
 	}
 	if (run.phase === "issue_created") {
 		// Once the Hoja issue exists, the launch is still refused if its deadline passed: no worker starts after expiry.
-		if (pastDeadline(run, deps)) return failRun(run, deps, `deadline passed before the worker tab; not launched. Hoja ${run.hoja?.identifier} remains In Progress and needs a human decision`);
+		// The same rule holds for a local run: nothing starts after expiry, and there is no issue to leave behind.
+		const leftover = run.hoja ? `Hoja ${run.hoja.identifier} remains In Progress and needs a human decision` : "the run has no issue to update";
+		if (pastDeadline(run, deps)) return failRun(run, deps, `deadline passed before the worker tab; not launched. ${leftover}`);
 		// Launch gate. A worker's first act is loading the extension source under its cwd, so a source caught mid-write
 		// kills the tab before any run event exists. Retrying here — before a tab is opened — keeps the failure actionable
 		// instead of leaving a dead tab and a silent `lost` run. See .pi/lib/claw/preflight.ts.
@@ -364,7 +450,7 @@ export async function continueRun(run: Run, deps: LaunchDeps): Promise<Run> {
 		if (!gate.ok) {
 			const tried = gate.attempts > 1 ? ` after ${gate.attempts} attempts` : "";
 			const where = run.source ? ` The run was created from ${describeSource(run.source)}.` : "";
-			return failRun(run, deps, `launch gate refused the worker tab${tried}: ${gate.error}.${where} No tab was opened; fix the source, then spawn a new run. Hoja ${run.hoja?.identifier ?? "(none)"} remains In Progress and needs a human decision`);
+				return failRun(run, deps, `launch gate refused the worker tab${tried}: ${gate.error}.${where} No tab was opened; fix the source, then spawn a new run. ${leftover}`);
 		}
 		run.sourceAtLaunch = gate.source;
 		run.launchWarning = gate.warnings.length ? gate.warnings.join("; ").slice(0, 400) : undefined;

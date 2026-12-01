@@ -255,11 +255,13 @@ export async function handleRequest(req: Request, deps: DaemonDeps): Promise<unk
 			return summary(run);
 		}
 		case "resume": {
-			// Same run, same Hoja issue, same session file: a resume never creates anything. Every refusal (live worker,
+			// Same run, same record, same session file: a resume never creates anything. Every refusal (live worker,
 			// missing session, in-flight resume, deleted issue, spent budget) is an error with the next step in it.
 			const run = store.getRun(req.runId);
 			if (!run) throw new Error(`no run ${req.runId}`);
-			if (!run.hoja) throw new Error(`run ${run.id} has no Hoja issue, so a resume would have nowhere to report; spawn a new run with claw_spawn`);
+			// A local run is resumable on its own record. A board-backed run whose issue create never resolved is not:
+			// nobody knows where its work would be reported, so it needs a human, not another attempt.
+			if (!run.hoja && !run.noIssue) throw new Error(`run ${run.id} never got a Hoja issue (its create is still unresolved), so a resume would have nowhere to report; resolve the issue or spawn a new run with claw_spawn`);
 			let live: Set<number> | undefined;
 			try { live = await liveBlocks(tern); } catch { live = undefined; }
 			// The same facts the listing uses: a resume must never reach a different verdict than the row it was called on.
@@ -290,7 +292,15 @@ export async function handleRequest(req: Request, deps: DaemonDeps): Promise<unk
 			else if (when.kind === "at") { if (Number.isNaN(Date.parse(when.at))) throw new Error("at must be an ISO time"); nextFireAt = new Date(when.at).toISOString(); }
 			else if (!store.getRun(when.runId)) throw new Error(`on_exit: no run ${when.runId}`);
 			// Refuse an unknown project or assignee now, not on every later fire (a trigger that can never launch).
-			if (req.action.kind === "spawn") { validateSpawn(req.action); await deps.hoja.resolve(req.action.project, req.action.assignee); }
+			if (req.action.kind === "spawn") {
+				validateSpawn(req.action);
+				// A trigger with no project fires local runs; one with a project is validated now, while a human is here
+				// to fix it, rather than at 3am when it fires and fails.
+				if (req.action.project?.trim()) {
+					if (!deps.hoja) throw new Error("Hoja is not configured (set HOJA_API_URL and HOJA_TOKEN), so this trigger's project cannot be resolved; omit project to fire local runs");
+					await deps.hoja.resolve(req.action.project, req.action.assignee);
+				}
+			}
 			const trigger: Trigger = { id, when, action: req.action, enabled: true, once: req.once, createdAt: now.toISOString(), nextFireAt, fired: 0 };
 			// The session that added the trigger owns what it fires: its notices and the runs it starts.
 			if (req.owner) trigger.owner = req.owner;
@@ -304,7 +314,6 @@ export async function handleRequest(req: Request, deps: DaemonDeps): Promise<unk
 
 function validateSpawn(input: SpawnInput): void {
 	if (!input.task?.trim()) throw new Error("task is required");
-	if (!input.project?.trim()) throw new Error("project is required");
 }
 
 /** Serves each request once. A response file is the completion marker, so a replayed request is a no-op. */
@@ -519,19 +528,27 @@ export async function flushOutbox(run: Run, deps: DaemonDeps): Promise<boolean> 
 	for (const op of run.outbox) {
 		if (op.done) continue;
 		if (!run.hoja) { op.done = true; changed = true; continue; }
+		// The run reports to an issue, but this daemon has no board configured. Dropping the op would lose the only
+		// record that the report was owed, so it stays pending and says why; `syncError` is separate from `error` so a
+		// missing report can never hide a launch failure.
+		if (!deps.hoja) {
+			run.syncError = `Hoja is not configured here, so ${op.kind === "comment" ? "a comment" : `state "${op.state}"`} for ${run.hoja.identifier} stays pending`;
+			return changed;
+		}
+		const hoja = deps.hoja;
 		try {
 			const issueId = run.hoja.issueId;
-			const view = await deps.hoja.readIssue(issueId);
+			const view = await hoja.readIssue(issueId);
 			if (op.kind === "comment") {
 				if (!view.comments.some((c) => c.includes(opMarker(op.id)))) {
-					await deps.hoja.comment(issueId, op.body);
-					const after = await deps.hoja.readIssue(issueId);
+					await hoja.comment(issueId, op.body);
+					const after = await hoja.readIssue(issueId);
 					if (!after.comments.some((c) => c.includes(opMarker(op.id)))) throw new Error("comment not visible on read-back");
 				}
 			} else if (view.state.toLowerCase() !== op.state.toLowerCase()) {
-				const resolved = await deps.hoja.resolve(run.hoja.project, run.requestedAssignee);
-				await deps.hoja.setState(resolved, issueId, op.state);
-				const after = await deps.hoja.readIssue(issueId);
+				const resolved = await hoja.resolve(run.hoja.project, run.requestedAssignee);
+				await hoja.setState(resolved, issueId, op.state);
+				const after = await hoja.readIssue(issueId);
 				if (after.state.toLowerCase() !== op.state.toLowerCase()) throw new Error(`state read-back is "${after.state}", expected "${op.state}"`);
 			}
 			op.done = true;

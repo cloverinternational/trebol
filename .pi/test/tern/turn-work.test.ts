@@ -26,12 +26,14 @@ const cardText = (n: TspNode) => summaryText(
 	Number(String((n.p?.meta as string[] | undefined)?.[0] ?? "0").split(" ")[0]),
 );
 const cardLine = (n: TspNode) => [cardText(n), ...((n.p?.meta as string[] | undefined) ?? []).slice(1)].join(" · ");
+// The live head as it reads: its state, then the current call's label.
+const liveLine = (n: TspNode) => n.k === "tool" ? [n.p?.title, n.p?.target].filter(Boolean).join(" · ") : String(n.p?.text ?? "");
 // The native step heads a work card holds, in call order.
 const bodyOf = (group: TspNode) => (group.c ?? []).find((n) => n.p?.role === "tern.work-body");
 const stepsOf = (group: TspNode) => (bodyOf(group)?.c ?? []).filter((n) => n.k === "tool" && String(n.id).startsWith("t-"));
 const failedBadge = (card: TspNode) => ((card.p?.badges as Array<{ text: string }> | undefined) ?? []).some((b) => / failed$/.test(b.text));
 const workView = (nodes: readonly TspNode[]) => nodes.flatMap((n) =>
-	n.p?.role === "tern.work-live" ? [`LIVE ${String(n.p.text)}`] : n.p?.role === "tern.work" ? [`SUMMARY ${cardLine(n)}`] : []);
+	n.p?.role === "tern.work-live" ? [`LIVE ${liveLine(n)}`] : n.p?.role === "tern.work" ? [`SUMMARY ${cardLine(n)}`] : []);
 
 describe("replay corpus", () => {
 	it("is built from real recorded sessions with tool calls in every settled state", () => {
@@ -67,7 +69,7 @@ describe("replay corpus", () => {
 			expect(nodes[notice]!.p).toMatchObject({ wrap: "none", truncate: "end" });
 			expect(String(nodes[notice]!.p?.text)).toMatch(/^\[agent completed\] id=subagent-\S+ status=failed$/);
 			// The user turn: its card, then its final answer; the wakeup turn: its card, then its answer.
-			expect(roles.slice(roles.lastIndexOf("pi.user"))).toEqual(["pi.user", "tern.work", "pi.assistant", "tern.notice", "tern.work", "pi.assistant"]);
+			expect(roles.slice(roles.lastIndexOf("omp.user"))).toEqual(["omp.user", "tern.work", "omp.assistant", "tern.notice", "tern.work", "omp.assistant"]);
 			const cards = nodes.filter((n) => n.p?.role === "tern.work");
 			expect(stepsOf(cards.at(-2)!).map((step) => String(step.p?.title))).toEqual(["Tasks", "Subagent", "Subagent"]);
 		}
@@ -250,7 +252,7 @@ function* liveStates(events: readonly PiEventLike[]) {
 
 type ItemView = { id: string; role: string };
 // A rendered turn start: the user's message, or a visible custom notice (one tern.notice line).
-const isBoundaryNode = (n: TspNode) => n.p?.role === "pi.user" || n.p?.role === "tern.notice";
+const isBoundaryNode = (n: TspNode) => n.p?.role === "omp.user" || n.p?.role === "tern.notice";
 const toolIds = (items: readonly ItemView[]) => items.filter((i) => i.role === "tool").map((i) => i.id);
 
 // The four properties below replay 300 generated sessions and assert on every
@@ -309,7 +311,7 @@ describe("turn-work properties", () => {
 					if (n.c?.some((c) => c.k === "list" || c.k === "item")) note(where, "live card invents a list row");
 					// A live head carries the turn clock so Tern keeps counting it without new frames.
 					if (typeof n.p?.age !== "number") note(where, "live card has no age");
-					if (String(n.p?.text).includes("\n")) note(where, "live card text spans lines");
+					if (liveLine(n).includes("\n")) note(where, "live card text spans lines");
 				}
 				// Nothing rendered after the turn's user message is a tool row outside the live card.
 				const after = nodes.slice(nodes.findLastIndex(isBoundaryNode) + 1);
@@ -427,7 +429,7 @@ describe("turn line and running-work bar announce each piece of work once", () =
 			const state = newFrameState();
 			const main = applyFrames(writes, state);
 			return {
-				line: main.filter((n) => n.p?.role === "tern.work-live").map((n) => String(n.p?.text)),
+				line: main.filter((n) => n.p?.role === "tern.work-live").map(liveLine),
 				// The dock carries no work card any more: one pulse, and the jobs listed inside its hover card.
 				count: (state.nodes.get("work-count") as { p?: { text?: unknown } } | undefined)?.p?.text ?? null,
 				named: (state.nodes.get("work-now") as { p?: { text?: unknown } } | undefined)?.p?.text ?? null,
@@ -491,11 +493,11 @@ describe("expansion", () => {
 		running.apply({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Now checking the\nbuild log" } });
 		// Open by default, with no narration tail (the tail belongs to a folded card).
 		const open1 = running.nodes(false).slice(1);
-		expect(open1.map((n) => [n.k, n.p?.role, n.p?.status, n.p?.collapsed, n.p?.text])).toEqual([["tool", "tern.work-live", "running", false, "1 running · x"]]);
+		expect(open1.map((n) => [n.k, n.p?.role, n.p?.status, n.p?.collapsed, liveLine(n)])).toEqual([["tool", "tern.work-live", "running", false, "1 running · x"]]);
 		// Folded by the user: the same card with every step and its narration as children, plus the streaming tail.
 		running.setGroupCollapsed("g-t-a", true);
 		const folded2 = running.nodes(false).slice(1);
-		expect(folded2.map((n) => [n.k, n.p?.role, n.p?.status, n.p?.collapsed, n.p?.text])).toEqual([
+		expect(folded2.map((n) => [n.k, n.p?.role, n.p?.status, n.p?.collapsed, liveLine(n)])).toEqual([
 			["tool", "tern.work-live", "running", true, "1 running · x"],
 			["text", "tern.work-tail", undefined, undefined, "build log"],
 		]);

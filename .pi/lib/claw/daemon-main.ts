@@ -26,9 +26,14 @@ process.on("SIGTERM", stop);
 process.on("SIGINT", stop);
 process.on("exit", () => releaseLock(store));
 log(`claw daemon ${process.pid} started for ${workspace}${stamp ? ` at code ${stamp.key}` : ""}`);
+// A board is optional: Claw runs and reports through its own store when Hoja is unconfigured, and only a spawn that
+// names a project (or a parent) needs one. `configured` decides that here, once, instead of every call site sniffing
+// the environment — and it is the only place a client is constructed.
+const hoja = new HojaClient();
+if (!hoja.configured) log("Hoja is not configured (HOJA_API_URL/HOJA_TOKEN); Claw runs local-only, and a spawn that names a project will be refused");
 runDaemon({
 	store,
-	hoja: new HojaClient(),
+	hoja: hoja.configured ? hoja : undefined,
 	tern: ternExec,
 	workspace,
 	now: () => new Date(),

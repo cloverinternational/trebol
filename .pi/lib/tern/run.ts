@@ -9,45 +9,55 @@ import { readFile } from "node:fs/promises";
 import { appendFileSync, existsSync } from "node:fs";
 import { homedir, uptime } from "node:os";
 import { join } from "node:path";
-import {
-	createAgentSessionFromServices,
-	createAgentSessionRuntime,
-	createAgentSessionServices,
-	createEventBus,
-	getAgentDir,
-	initTheme,
-	SessionManager,
-} from "@earendil-works/pi-coding-agent";
-import { getNativeClipboard, StdinBuffer } from "@earendil-works/pi-tui";
-import { sessionCommandSource, type CommandSessionLike } from "./commands.ts";
-import { PiTernBridge, type PiSessionLike } from "./bridge.ts";
-import { createUiTrace } from "./ui-trace.ts";
-import { keyEffect } from "./keys.ts";
-import { createShortcutDispatcher, type ShortcutSession } from "./ext-shortcuts.ts";
-import { piBuiltinExtensions } from "./pi-builtins.ts";
-import { detectTern, helloQuery, PI_TSP_FEATURES, shouldProbe, splitInput } from "./tsp.ts";
+import type { createEventBus, SessionManager } from "@earendil-works/pi-coding-agent";
+import type { CommandSessionLike } from "./commands.ts";
+import type { PiSessionLike, PiTernBridge } from "./bridge.ts";
+import type { ShortcutSession } from "./ext-shortcuts.ts";
+// Paint path: only what draws the first frame. Nothing here reaches the Pi SDK, pi-tui or bridge.ts.
+import { detectTern, encodeTspBlob, helloQuery, PI_TSP_FEATURES, shouldProbe, splitInput, TernInlineSurface } from "./tsp.ts";
+import { startupBlob, startupNodes, trebolVersion } from "./startup-card.ts";
+import { PI_COMPOSER_CSS } from "./composer-style.ts";
+import { composerNodes, workingNodes } from "./composer-view.ts";
 import { bootGeneration, clearPaneRecord, openStartupSession, paneKey, pidAlive, readPaneBook, recordPaneSession } from "./startup-session.ts";
-import { startPlanContextClearHost } from "./plan-context.ts";
 
 const PROBE_MS = 1000;
 const stdin = process.stdin;
 const stdout = process.stdout;
-// Which pane owns which session, so a pane that lost its runner reopens its conversation instead of
-// starting over. See .pi/lib/tern/startup-session.ts.
-const PANE_BOOK = join(getAgentDir(), "tern-panes.json");
 // A reboot is the only restart that reopens a conversation; see .pi/lib/tern/startup-session.ts.
 const BOOT = bootGeneration(Date.now(), uptime());
+
+// Everything that is not needed to paint. The pane used to stay blank until this graph (the Pi SDK alone is
+// ~2,300 modules) and every extension had loaded; now it starts loading the moment the hello is written and the
+// startup skeleton is drawn while it loads (artifacts/tern-0.9.40/06-startup.md).
+function loadPi() {
+	return Promise.all([
+		import("@earendil-works/pi-coding-agent"),
+		import("@earendil-works/pi-tui"),
+		import("./bridge.ts"),
+		import("./commands.ts"),
+		import("./ui-trace.ts"),
+		import("./keys.ts"),
+		import("./ext-shortcuts.ts"),
+		import("./pi-builtins.ts"),
+		import("./plan-context.ts"),
+	]).then(([sdk, tui, bridge, commands, uiTrace, keys, shortcuts, builtins, planContext]) => ({ sdk, tui, bridge, commands, uiTrace, keys, shortcuts, builtins, planContext }));
+}
+type Pi = Awaited<ReturnType<typeof loadPi>>;
+
+// Which pane owns which session, so a pane that lost its runner reopens its conversation instead of
+// starting over. See .pi/lib/tern/startup-session.ts.
+const paneBook = (pi: Pi) => join(pi.sdk.getAgentDir(), "tern-panes.json");
 
 // A machine that went down takes the pane's program with it, and Tern restores the pane (same id) as a
 // plain login shell. Reopening that pane's own session is the whole durability story; a pane the user
 // closed on purpose starts over, and a live owner is never reopened.
-function startupSession(cwd: string): SessionManager {
+function startupSession(pi: Pi, cwd: string): SessionManager {
 	return openStartupSession({
-		sessionManager: SessionManager,
+		sessionManager: pi.sdk.SessionManager,
 		cwd,
 		fresh: process.env.PI_TERN_FRESH === "1" || process.env.PI_TERN_RESUME === "0",
 		key: paneKey(process.env),
-		book: readPaneBook(PANE_BOOK),
+		book: readPaneBook(paneBook(pi)),
 		selfPid: process.pid,
 		exists: (sessionFile) => existsSync(sessionFile),
 		alive: pidAlive,
@@ -79,6 +89,12 @@ function startTsp(): void {
 	let connecting = false;
 	let probeTimer: NodeJS.Timeout | undefined;
 	let lastCtrlC = 0;
+	// The skeleton surface, painted on the hello reply before Pi has loaded; the bridge adopts it.
+	let surface: TernInlineSurface | undefined;
+	// Input that arrives while Pi loads: replayed in order once the session is bound, never dropped.
+	let early = "";
+	let ready = false;
+	let keyBuffer: { process(data: string): void } | undefined;
 
 	const restore = (): void => {
 		if (restored) return;
@@ -99,8 +115,11 @@ function startTsp(): void {
 
 	// StdinBuffer yields whole key sequences (kitty CSI u, bracketed paste) instead of raw chars.
 	// The bridge owns the draft; keys only edit it through the bridge.
-	const keyBuffer = new StdinBuffer();
-	keyBuffer.on("data", (sequence: string) => {
+	const bindKeys = (pi: Pi): void => {
+	const { keyEffect } = pi.keys;
+	const buffer = new pi.tui.StdinBuffer();
+	keyBuffer = buffer;
+	buffer.on("data", (sequence: string) => {
 		// An extension's registered chord is consumed here, before the composer's own
 		// map: voice's Ctrl+Space must not also be looked up as text.
 		if (bridge && shortcuts?.(sequence)) return;
@@ -146,13 +165,30 @@ function startTsp(): void {
 		} else if (effect.kind === "text") bridge.appendDraft(effect.text);
 	});
 	// Pasted text stays in the draft; embedded newlines do not submit.
-	keyBuffer.on("paste", (text: string) => {
+	buffer.on("paste", (text: string) => {
 		if (bridge?.applyGitPaste(text)) return;
 		bridge?.pasteText(text);
 	});
+	};
 
-	const onData = (chunk: Buffer): void => {
-		const text = chunk.toString("utf8");
+	// The first frame, drawn from the hello reply alone: the startup card, omp's Spindle working row reading
+	// "Starting Pi…", and an empty composer. The bridge's first render diffs against exactly this.
+	const paintSkeleton = (credits: number, apc: number, kinds: string[]): string[] => {
+		const skeleton = new TernInlineSurface((d) => stdout.write(d), "pi", credits, apc);
+		skeleton.open("pi");
+		skeleton.stylesheet("composer", PI_COMPOSER_CSS);
+		const logo = startupBlob();
+		for (const chunk of encodeTspBlob(logo.id, logo.mime, logo.base64)) stdout.write(chunk);
+		skeleton.render(
+			startupNodes(logo, trebolVersion()),
+			[...workingNodes({ label: "Starting Pi…", shimmer: kinds.includes("shimmer") }), ...composerNodes({ draft: "", busy: false, sendable: false, effortKind: kinds.includes("effort") })],
+		);
+		surface = skeleton;
+		return [logo.id];
+	};
+
+	const onData = (chunk: Buffer): void => onText(chunk.toString("utf8"));
+	const onText = (text: string): void => {
 		// Opt-in raw input log (keys and TSP events as they arrive), for diagnosing platform input differences.
 		if (process.env.PI_TERN_INPUT_LOG) {
 			try {
@@ -161,14 +197,21 @@ function startTsp(): void {
 				// Diagnostics only.
 			}
 		}
-		if (!bridge) {
-			if (connecting || restored) return;
+		if (!ready) {
+			if (restored) return;
+			if (connecting) {
+				// Acks keep the skeleton's frame credits flowing; everything is kept for replay after bind.
+				early += text;
+				if (surface) for (const msg of splitInput(text).messages) surface.handleEvent(msg);
+				return;
+			}
 			raw += text;
 			const capabilities = detectTern(raw);
 			if (capabilities) {
 				connecting = true;
 				clearTimeout(probeTimer);
-				void connect(capabilities.credits, capabilities.apc, capabilities.kinds).catch((error: unknown) => {
+				const sentBlobs = paintSkeleton(capabilities.credits, capabilities.apc, capabilities.kinds);
+				void connect(capabilities.credits, capabilities.apc, capabilities.kinds, sentBlobs).catch((error: unknown) => {
 					process.stderr.write(`[tern: failed to start Pi session: ${error instanceof Error ? error.message : String(error)}]\n`);
 					restore();
 					process.exitCode = 1;
@@ -179,6 +222,7 @@ function startTsp(): void {
 			}
 			return;
 		}
+		if (!bridge || !keyBuffer) return;
 		const parsed = splitInput(pending + text);
 		pending = parsed.rest;
 		for (const msg of parsed.messages) bridge.handle(msg);
@@ -189,19 +233,28 @@ function startTsp(): void {
 			pendingTimer = setTimeout(() => {
 				const held = pending;
 				pending = "";
-				keyBuffer.process(held);
+				keyBuffer?.process(held);
 			}, ESC_FLUSH_MS);
 	};
 
-	const uiTrace = process.env.PI_TERN_UI_TRACE === "0" ? undefined : createUiTrace(join(getAgentDir(), "tern-trace"));
-	const connect = async (credits: number, apc: number, kinds: string[]): Promise<void> => {
+	const connect = async (credits: number, apc: number, kinds: string[], sentBlobs: string[]): Promise<void> => {
+		const pi = await loadPi();
+		const { createAgentSessionRuntime, createEventBus, getAgentDir, initTheme } = pi.sdk;
+		const { PiTernBridge } = pi.bridge;
+		const { sessionCommandSource } = pi.commands;
+		const { createShortcutDispatcher } = pi.shortcuts;
+		const { startPlanContextClearHost } = pi.planContext;
+		const PANE_BOOK = paneBook(pi);
+		enableWindowsVtInput(pi);
+		bindKeys(pi);
+		const uiTrace = process.env.PI_TERN_UI_TRACE === "0" ? undefined : pi.uiTrace.createUiTrace(join(getAgentDir(), "tern-trace"));
 		// One bus shared by extensions (ask-user's remote-ask runtime) and the bridge's ask dialog.
 		const events = createEventBus();
 		const cwd = process.cwd();
-		const runtime = await createAgentSessionRuntime(createRuntime(events), {
+		const runtime = await createAgentSessionRuntime(createRuntime(pi, events), {
 			cwd,
 			agentDir: getAgentDir(),
-			sessionManager: startupSession(cwd),
+			sessionManager: startupSession(pi, cwd),
 		});
 		// "Approve + Clear Context" needs a command-capable session runtime: the
 		// plan-mode tool reports intent, then this host waits for the turn to end,
@@ -248,6 +301,9 @@ function startTsp(): void {
 			credits,
 			apc,
 			kinds,
+			// Adopt the skeleton Tern already shows; the logo blob went out with it.
+			surface,
+			sentBlobs,
 			onClose: restore,
 			// Records the raw Pi event stream (one {at, event} JSON line each) for replay tests; off unless set.
 			// Dogfooding UI trace (on unless PI_TERN_UI_TRACE=0): event types and per-render rows in ~/.pi/agent/tern-trace/.
@@ -325,25 +381,22 @@ function startTsp(): void {
 		});
 		await bindSession(runtime.session);
 		rememberSession(runtime.session);
+		// Whatever was typed or clicked while Pi loaded, in the order it arrived.
+		ready = true;
+		const held = early;
+		early = "";
+		if (held) onText(held);
 		stdout.write("\r\n[tern: enter sends; esc cancels or clears; double esc on an empty draft opens the configured session action; ctrl-c closes]\r\n");
 	};
 
-	// Windows: a ConPTY console delivers keys as VT sequences (modified keys, kitty input, and Tern's OSC 877
-	// messages) only with ENABLE_VIRTUAL_TERMINAL_INPUT, which Pi's own ProcessTerminal sets the same way. On
-	// win32 pi-tui's native clipboard object is that platform helper.
-	if (process.platform === "win32") {
-		try {
-			(getNativeClipboard() as { enableVirtualTerminalInput?: () => boolean } | undefined)?.enableVirtualTerminalInput?.();
-		} catch {
-			// No native helper: Shift+Tab and other modified keys may arrive unmodified.
-		}
-	}
 	stdin.setRawMode(true);
 	stdin.resume();
 	stdin.on("data", onData);
 	// Bracketed paste: a paste or a file drop arrives whole (StdinBuffer's `paste`), so its newlines never submit
 	// and dropped paths can become attachments. Without it Tern types the text in character by character.
 	stdout.write("\x1b[?2004h");
+	// Pi starts loading only once the skeleton is painted (connect): evaluating its module graph holds the event
+	// loop, so starting it here made Tern's hello reply, and with it the first frame, wait ~350 ms.
 	stdout.write(helloQuery("pi", [...PI_TSP_FEATURES]));
 	probeTimer = setTimeout(() => {
 		if (!bridge && !connecting) {
@@ -355,9 +408,23 @@ function startTsp(): void {
 
 // Builds services with Tern's event bus and the session for each runtime replacement, mirroring Pi's main.js,
 // including Pi's built-in extensions (MCP, codemode, tool_search), which an SDK caller must pass itself.
-function createRuntime(events: ReturnType<typeof createEventBus>) {
+// Windows: a ConPTY console delivers keys as VT sequences (modified keys, kitty input, and Tern's OSC 877
+// messages) only with ENABLE_VIRTUAL_TERMINAL_INPUT, which Pi's own ProcessTerminal sets the same way. On
+// win32 pi-tui's native clipboard object is that platform helper. It is enabled once pi-tui has loaded; a key
+// pressed before then may arrive unmodified.
+function enableWindowsVtInput(pi: Pi): void {
+	if (process.platform !== "win32") return;
+	try {
+		(pi.tui.getNativeClipboard() as { enableVirtualTerminalInput?: () => boolean } | undefined)?.enableVirtualTerminalInput?.();
+	} catch {
+		// No native helper: Shift+Tab and other modified keys may arrive unmodified.
+	}
+}
+
+function createRuntime(pi: Pi, events: ReturnType<typeof createEventBus>) {
+	const { createAgentSessionFromServices, createAgentSessionServices } = pi.sdk;
 	return async ({ cwd, agentDir, sessionManager, sessionStartEvent }: { cwd: string; agentDir: string; sessionManager: SessionManager; sessionStartEvent?: unknown }) => {
-		const extensionFactories = (await piBuiltinExtensions()) as never;
+		const extensionFactories = (await pi.builtins.piBuiltinExtensions()) as never;
 		const services = await createAgentSessionServices({ cwd, agentDir, resourceLoaderOptions: { eventBus: events, extensionFactories } });
 		const created = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent: sessionStartEvent as never });
 		return { ...created, services, diagnostics: services.diagnostics };

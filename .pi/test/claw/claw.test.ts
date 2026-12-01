@@ -534,8 +534,9 @@ describe("claw worker side", () => {
 		expect(validateFinish({ outcome: "failed", summary: "no", evidence: [] }).outcome).toBe("failed");
 	});
 
-	it("depth one: agent-spawning tools are blocked for workers", () => {
-		for (const name of ["Subagent", "Delegate", "BackgroundTask", "Agent", "claw_spawn"]) expect(WORKER_BLOCKED_TOOLS).toContain(name);
+	it("depth one: workers cannot start other workers, but may use in-session Subagent", () => {
+		for (const name of ["Delegate", "BackgroundTask", "Agent", "claw_spawn"]) expect(WORKER_BLOCKED_TOOLS).toContain(name);
+		expect(WORKER_BLOCKED_TOOLS).not.toContain("Subagent");
 		expect(WORKER_BLOCKED_TOOLS).not.toContain("Read");
 	});
 
@@ -551,7 +552,8 @@ describe("claw worker side", () => {
 			const prev = { run: process.env.PI_CLAW_RUN, dir: process.env.PI_CLAW_DIR };
 			process.env.PI_CLAW_RUN = run.id; process.env.PI_CLAW_DIR = store.dir;
 			try { clawExtension(pi); } finally { process.env.PI_CLAW_RUN = prev.run; process.env.PI_CLAW_DIR = prev.dir; }
-			expect(handlers.tool_call({ toolName: "Subagent" })).toMatchObject({ block: true });
+			expect(handlers.tool_call({ toolName: "Subagent" })).toBeUndefined();
+			expect(handlers.tool_call({ toolName: "claw_spawn" })).toMatchObject({ block: true });
 			expect(handlers.tool_call({ toolName: "Read" })).toBeUndefined();
 			await expect(tools.claw_finish.execute("c1", { outcome: "completed", summary: "x", evidence: [] })).rejects.toThrow("completed requires evidence");
 			await tools.claw_finish.execute("c2", { outcome: "completed", summary: "x", evidence: ["ls"] });

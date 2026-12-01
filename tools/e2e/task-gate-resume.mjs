@@ -93,7 +93,7 @@ try {
     "--extension", join(repo, "extensions/taskmanage/extension.ts"),
     "--no-tools", "--tools", "TaskManage,bash",
     "--no-skills", "--no-context-files", "--mode", "json", "--print", "--approve", "--",
-    "Read and execute your Claw task file in full.",
+    "Open and execute your Claw task file in full.",
   ];
   child = spawn(executable, args, {
     cwd: workspace,

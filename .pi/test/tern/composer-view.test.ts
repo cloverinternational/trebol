@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { composerNodes, contextThresholds, formatCount, modelDisplayName } from "../../lib/tern/composer-view.ts";
+import { composerNodes, contextThresholds, formatCount, modelDisplayName, workingNodes } from "../../lib/tern/composer-view.ts";
 import { parseGitStatus } from "../../lib/tern/git-facts.ts";
 
 const find = (nodes: any[], id: string): any => {
@@ -26,19 +26,23 @@ describe("OMP composer port", () => {
 		expect(modelDisplayName({ id: "gpt-x" })).toBe("gpt-x");
 	});
 
-	it("shows the turn's own clock while it runs, and nothing while idle", () => {
-		const bar = (facts: Record<string, unknown>) => {
-			const [col] = composerNodes({ draft: "", busy: false, ...facts } as never);
-			const barNode = (col.c ?? []).find((n: any) => n.p?.role === "omp.composer.bar")!;
-			return (barNode.c ?? []).map((n: any) => n.id);
-		};
-		expect(bar({ busy: true, turnAgeMs: 4200 })).toContain("composer-turn");
-		// Tern counts the timer on from `age`, so the node carries no text and no ticking frame is needed.
-		const [col] = composerNodes({ draft: "", busy: true, turnAgeMs: 4200 });
-		expect(find([col], "composer-turn")?.p).toMatchObject({ age: 4200, format: "short", role: "omp.composer.turn" });
-		// Idle, or a turn whose start was never observed: no clock is invented.
-		expect(bar({ busy: false, turnAgeMs: 4200 })).not.toContain("composer-turn");
-		expect(bar({ busy: true })).not.toContain("composer-turn");
+	it("draws the turn as omp's Spindle working row, not as a clock in the bar", () => {
+		const [col] = composerNodes({ draft: "", busy: true });
+		expect(find([col], "composer-turn")).toBeUndefined();
+		const [hud] = workingNodes({ turnAgeMs: 4200, shimmer: true });
+		expect(hud.p?.role).toBe("omp.hud.activity");
+		const row = find([hud], "working")!;
+		expect(row.p?.role).toBe("omp.working");
+		// The starburst must be a direct child of the working row: only then does Tern paint the Spindle mark.
+		expect(row.c?.[0]).toMatchObject({ k: "spinner", p: { style: "starburst" } });
+		expect(row.c?.map((n) => n.id)).toEqual(["working-spin", "working-age", "working-sep", "working-label"]);
+		// Tern counts the timer on from `age`, so no ticking frame is needed.
+		expect(find([hud], "working-age")?.p).toMatchObject({ age: 4200, format: "short" });
+		expect(find([hud], "working-label")).toMatchObject({ k: "shimmer", p: { role: "omp.working.label", spans: [{ t: "Working…", s: "muted" }] } });
+		// A turn whose start was never observed gets no invented clock; a terminal without shimmer gets text.
+		const [plain] = workingNodes({});
+		expect(find([plain], "working-age")).toBeUndefined();
+		expect(find([plain], "working-label")?.k).toBe("text");
 	});
 
 	it("mirrors OMP's dock frame for the same facts", () => {

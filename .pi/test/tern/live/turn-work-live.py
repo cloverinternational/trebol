@@ -49,7 +49,7 @@ def visible_text_boxes(selector=".sf-region.sf-main *"):
             and "sf-tbl-probe" not in n.get("class", "")]
 
 WORK_SELECTOR = ", ".join(f".sf-region.sf-main {r}" for r in (
-    "[data-role='tern.work-live']", "[data-role='tern.work']", "[data-role='tern.work'] *", "[data-role='pi.user']", "[data-role='pi.user'] *"))
+    "[data-role='tern.work-live']", "[data-role='tern.work']", "[data-role='tern.work'] *", "[data-role='omp.user']", "[data-role='omp.user'] *"))
 
 def snapshot(tag):
     reg = region()

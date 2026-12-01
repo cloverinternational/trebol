@@ -4,7 +4,68 @@ Release metadata is kept in `package.json`, `update-manifest.json`, and this fil
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-01
+
+### Highlights
+
+- Agent whiteboards in Tern: a `whiteboard` tool opens, reads, edits, verifies, undoes and redoes canvas blocks through a small window-Lua bridge plugin, with composites (`sticky`, `table`, `chart`, `diagram`), SVG rasterization and free-space placement
+- The pane is omp's chat surface on Tern 0.9.40 — native reader and composer skin, the Spindle working row, folded thought sections — and it paints before Pi loads: first frame 870 → 54 ms, ready to type 1,105 → 959 ms
+- Claw no longer requires Hoja: a `claw_spawn` without a project starts a local run, and a worker's `claw_finish` can no longer be batched with another call
+- Whiteboard edit failures are traceable: the `edits` schema declares its fields and every failure names the board, the edit as written, the keys that arrived and the likely cause
+- Fixed: transcript and composer prose draw in the UI face with code re-pinned to mono, and `npm run lint:tern` measures that face with a coverage guard
+
 ### Added
+
+- Tern 0.9.40 native look. The pane opens as omp's chat surface (`role: "omp.session"`) and the transcript uses
+  omp's `omp.user` / `omp.assistant` roles, so Tern's chat skin draws it: the user's bubble, sans prose and mono
+  code in the reader column, and the floating composer. While a turn runs, the dock shows omp's working row with
+  Tern's Spindle animation (a `starburst` spinner in `omp.working`, `composer-view.ts` `workingNodes`). That row
+  replaces the composer-bar clock. Model reasoning is shown as folded native thought sections ("Thought for
+  Ns", a live Spindle head while it streams). Shell fences in replies keep Run, pinned to the session folder.
+  Steps in the turn card keep their native icons and indentation. Research notes: `artifacts/tern-0.9.40/`.
+- Faster pane startup: `run.ts` paints the startup card, the Spindle "Starting Pi…" row and the composer from the
+  hello reply, then loads Pi, and the bridge adopts that surface. Input typed during loading is replayed
+  instead of dropped. The startup card's file watchers skip git-ignored folders and start 2 s after startup.
+  Warm median: first frame 870 → 54 ms, ready to type 1,105 → 959 ms.
+
+### Fixed
+
+- Claw no longer requires Hoja. A `claw_spawn` (or `Agent`) without `project` starts a local run whose record is the Claw
+  store: `Run.noIssue`, `project: ""`, no issue created, no outbox retried against a board that does not exist, and a
+  task file that says there is no issue instead of naming `(pending)`. Naming a project or a parent on a daemon with no
+  board used to fail at the first `claw_spawn` with `Hoja project … not found` after a half-created run record; it now
+  refuses before anything is written and names `HOJA_API_URL`/`HOJA_TOKEN`. `/claw on` stops depending on a check that
+  only surfaced at spawn time: `daemon-main.ts` decides once whether a configured `HojaClient` exists and logs
+  `Hoja is not configured … Claw runs local-only`. `claw_resume` no longer dereferences a missing `run.hoja`, and the
+  outbox keeps a board-backed run's writes pending (with `syncError`) instead of dropping them when the board is absent.
+  Tests: `.pi/test/claw/local-run.test.ts` (9 cases, six of which fail on the previous code).
+- Tern: a tool step's timer no longer restarts on every streamed argument (`age: 0` before the call started).
+  `empty` states draw their explanatory line (`text`, not `description`), and the MCP loading skeleton uses
+  `shape`/`rows`. The turn card no longer draws the plug icon (`name: "work"` is not a Tern icon). The CSS that
+  restated the composer's sizes and faces is gone (`npm run lint:tern` was failing on 24 type-scale errors).
+  `lint:tern:self-test` now accounts for 0.9.40 accepting `:has()` and `~`.
+
+- Agent whiteboards in Tern: a `whiteboard` tool (`.pi/lib/tern/whiteboard.ts`, registered by
+  `extensions/tern-browser` on the native runtime only) lets the agent open, read, edit, look at, undo and
+  redo Tern canvas blocks — shapes, labelled arrows bound to shapes, text, ink, images, styles, grouping and
+  `layout` — one undo step per edit call, nothing applied when any edit fails. Tern 0.9.40 offers this only
+  to window Lua (`cx.whiteboard`), so `tern-plugins/whiteboard` is a small window plugin that answers
+  `tern open <id>.trebol-wb.json` requests through `tern.route.open`; the tool links it with `op: "setup"`
+  and refuses to send a request while the plugin is not Ready. Unit: `.pi/test/tern/whiteboard.test.ts`;
+  live: `node --experimental-strip-types tools/e2e/tern-whiteboard.mjs`.
+- Whiteboard as a scratchboard: `edit` takes `sticky`, `table`, `chart` (bar, line, pie) and `diagram` ops that
+  expand into native, editable Tern shapes grouped under one ref and placed in free space in the user's view;
+  SVG files and inline `svg` markup are rasterized with resvg (new runtime dependency `@resvg/resvg-js`), which
+  `cx.whiteboard` refuses on its own; and every edit is verified — read back, checked for overlaps, arrows through
+  shapes, labels that do not fit and shapes outside the view, and pictured — so the agent fixes problems before
+  calling a drawing done (`.pi/lib/tern/whiteboard-compose.ts`).
+- Whiteboard concurrency without stealing focus: `look` and the after-edit verification now capture through
+  the composer's non-focusing `capturePreview` path (a passive screen shot when the block is on screen, else the
+  hash-addressed document render, polled briefly because the document lags an edit) instead of `captureCanvas`'s
+  focus-then-return, so an agent checking its work never yanks the user's viewport. Composite placement now holds
+  a per-board lock across read→expand→edit, so concurrent agents can no longer read the same free-space snapshot
+  and stack on the same slot (`.pi/lib/tern/whiteboard.ts` `withBoardLock`). Unit: `.pi/test/tern/whiteboard.test.ts`
+  (concurrent stickies land apart; stale and live locks).
 
 - Work registration (HOJA-757, `.pi/lib/runtime/work-registration.ts`). Real session traces showed 18 of 91
   working prompts registered as tasks, no sub-issue ever created, and users typing "please update your task". Each
@@ -35,6 +96,40 @@ Release metadata is kept in `package.json`, `update-manifest.json`, and this fil
 
 ### Fixed
 
+- The transcript and the composer draw their prose in the UI face instead of the terminal face. Tern draws every
+  surface in the terminal font by default and a scoped program sheet cannot restyle its region, so
+  `.pi/lib/tern/composer-style.ts` now sets `--sans` where the text is drawn — every `.sf-md .md` (answers, user
+  bubbles, work narration, `/btw`) and the composer's `.sf-editor` — and re-pins code fences, inline `code`,
+  mermaid sources and the `.sf-t-*` machine tokens to `--tv-font`. The old rule covered user bubbles and a single
+  `:last-child` assistant column, so most of the transcript stayed mono. `npm run lint:tern` measures the computed
+  `fontFamily` of those boxes (`text-face`) with a coverage guard, so a selector that stops matching fails instead
+  of passing with zero elements.
+- Claw workers may use `Subagent` for in-session sub-agents. `Agent`, `Delegate`, `BackgroundTask` and the `claw_*`
+  spawners stay blocked, so a worker still cannot start another worker.
+- `claw_spawn` accepts `parent` (an existing Hoja identifier). The worker's issue is created as a sub-issue of it, in
+  the same team; an unknown or other-team parent is refused before anything is written.
+- A Claw worker's first turn no longer sends it to a tool that cannot read its task file. The launch instruction said
+  `Read and execute your Claw task file in full: <path>`, but `Read` in this harness is the artifact viewer
+  (`readArtifact`), which accepts images, SVG and PDF only and answers a `.md` path with an ERROR telling the caller to
+  use `sed`. The instruction is now `taskInstruction()` in `.pi/lib/claw/spawn.ts`, names the shell and spells out the
+  command; the tests, the byte-identity case with `/upgrade` and `tools/e2e/claw-goal-always.mjs` all read that one
+  function, so the wording can no longer drift from the tool. Proven by running the named command against a real task
+  file and by calling `readArtifact` on it (`.pi/test/claw/upgrade-launch.test.ts`).
+- A Claw worker's ending call can no longer be batched. Pi's default tool mode executes sibling calls from one
+  assistant message concurrently, so a `claw_finish` sent alongside another tool reported the run's outcome while that
+  work was still running — and the run's tab can be closed on the report. The tool now declares `executionMode:
+  "sequential"` and the worker's `tool_call` preflight refuses a finish that shares its assistant message with any other
+  call (or that a tool issued via codemode/`executeTool`), recording nothing and telling the model to call it alone;
+  it fails closed when the batch cannot be established. Proven with Pi's real agent loop plus controls that measure the
+  concurrent defect and the serialization: `.pi/test/claw/finish-never-batched.test.ts`.
+- Whiteboard tool errors are now traceable. The `edits` schema declares every field an edit accepts and sets
+  `additionalProperties: true`: a client that validated a call against the old schema (only `op` declared) sent
+  every `add` back as `{"op":"add"}`, which surfaced only as Tern's "add toma un `type`" — in Spanish, with no
+  sign of what the tool had received (trebol#482). A `type`-less `add` is now refused before any request file is
+  written, and a Tern edit failure is framed by `editFailure` with the board, the edit count, the edit as the
+  caller wrote it (its own index, not Tern's expanded position), the keys that actually arrived, bounded JSON and
+  the field list for `add`; Tern's own wording is kept verbatim as the evidence. Tests:
+  `.pi/test/tern/whiteboard.test.ts` (48 pass).
 - `npm run test:integration` no longer reports success without running anything. With
   `PI_SWARM_POSTGRES_URL` set it printed "Optional integration path enabled" and exited 0 while
   exercising no database and no worker. It now refuses: it writes

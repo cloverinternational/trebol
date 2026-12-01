@@ -1,6 +1,7 @@
 # /claw v1
 
-Orchestrator in one Pi session; each worker is a visible Tern tab running pi on one task, with one Hoja issue.
+Orchestrator in one Pi session; each worker is a visible Tern tab running pi on one task, with one Hoja issue when a
+Hoja board is configured (see *Hoja is optional* below).
 Code: `.pi/lib/claw/` (store, spawn lifecycle, daemon, Hoja client, Tern launcher, worker helpers),
 `extensions/claw/` (orchestrator tools + `/claw`; worker gate + `claw_finish` when `PI_CLAW_RUN` is set).
 Tests: `.pi/test/claw/claw.test.ts` (lifecycle, daemon, Hoja, Tern, worker) and
@@ -21,10 +22,26 @@ locations, then `tern` on PATH, and the launcher spawns the same one in the same
 running the pane therefore no longer reports it as missing, and the reported path is the binary Claw actually runs.
 `npm run doctor` reports the same three tools and accepts the same off-PATH copies.
 
+### Hoja is optional
+
+Hoja is **not** a prerequisite. `claw_spawn` without `project` starts a **local run**: no issue is created, `Run.noIssue`
+is set, `project` is `""`, and the run's whole record is the Claw store — its run record, events, task file, derived goal
+and `claw_finish`. The worker's task file says so plainly ("This run has no Hoja issue…") instead of naming a `(pending)`
+identifier, and such a run's outbox is drained as done rather than retried against a board that does not exist.
+`/claw on` never probes Hoja, so this works on a machine that has none.
+
+Naming a `project` (or a `parent`, which is a sub-issue) is a request for a board. On a daemon without one that request
+is refused **before any run record is written**, with the fix in the message (`HOJA_API_URL`/`HOJA_TOKEN`); a spawn
+trigger is validated the same way when it is added. `daemon-main.ts` decides once, at startup, whether a configured
+`HojaClient` exists and logs `Hoja is not configured … Claw runs local-only` when it does not. Two cases stay
+deliberately conservative: a run whose issue *create* was already dispatched keeps its intent and is reconciled later
+rather than failed (a late commit may exist), and a run that already reports to an issue is refused by `claw_resume` and
+left pending by the outbox when this daemon has no board — a report that cannot be delivered is never silently dropped.
+
 ## Commands and tools
 
 - `/claw on` — first check the mandatory executables (`pi`, `tern`, `rg`; see *Prerequisites*). If one is missing it is named with why Claw needs it and the step that installs it, the install is offered through a confirm (No, an unavailable dialog or a cancelled one all mean "install it yourself"), and **nothing is enabled and no daemon starts** until they exist. Then: start the singleton daemon if absent; register this session's own inbox cursor (see *Several Claw sessions on one workspace*); rename the tab that holds this pane (`TERN_PANE`) to `Claw`. Only that block's tab is renamed, only after Tern confirms the pane is live and the name sticks. A refused rename, or a pane outside Tern, is reported as a warning and Claw stays on: the name is cosmetic, the pane is still recorded, and worker tabs still open in its session. It also switches this session's routing (below).
-- Routing while on (`.pi/lib/claw/mode.ts`): the single `Agent` tool routes to Claw spawn (`project` required). `Subagent`, `BackgroundTask`, `Delegate`, `DelegateOutput`, `SubagentOutput`, `TaskOutput`, `AgentControl`, `wait_for_agent`, `multi_agent_wait` are removed from the active set and refused at `tool_call`. Orchestrator tools (`claw_spawn|list|read|send|cancel|trigger`) are active only while on. Off restores the prior active set captured at `/claw on`; a session shutdown restores it too and does not change the store control (triggers keep firing).
+- Routing while on (`.pi/lib/claw/mode.ts`): the single `Agent` tool routes to Claw spawn (`project` optional; omit it for a local run). `Subagent`, `BackgroundTask`, `Delegate`, `DelegateOutput`, `SubagentOutput`, `TaskOutput`, `AgentControl`, `wait_for_agent`, `multi_agent_wait` are removed from the active set and refused at `tool_call`. Orchestrator tools (`claw_spawn|list|read|send|cancel|trigger`) are active only while on. Off restores the prior active set captured at `/claw on`; a session shutdown restores it too and does not change the store control (triggers keep firing).
 - Worker launch is plain terminal pi: the command sets `PI_TERN_UI=0` (the documented bypass of the Tern shell dispatch, `docs/reference/tern-pi-shell-dispatch.md`). Normal tools stay enabled; `-nt` is not used.
 - `/claw off` — suspend triggers and new runs. Running workers keep running and are still reconciled.
 - Per-chat mode: `/claw on|off` persists `claw-mode` in the session transcript; `/reload`, resume and restart restore the chat's own mode (routing and inbox ownership only, no daemon start, tab rename or store change). A new chat starts off. See `docs/claw/reload-persistence-2026-10-21.md`.
@@ -36,11 +53,29 @@ running the pane therefore no longer reports it as missing, and the reported pat
 - Worker only: `claw_finish {outcome: completed|failed|needs_user, summary, evidence[]}` (clears the completion goal
   first); `claw_goal {action: status|widen, criteria?}` reads or widens the goal. `completed` needs evidence.
 
+### The ending call is never batched
+
+Pi's default tool execution mode is `parallel`: sibling calls from one assistant message are preflighted in order and
+then executed **concurrently** (pi-agent-core `executeToolCalls`). `claw_finish` records the run's outcome, and the
+supervisor may close this tab on that report, so a finish issued in a batch either races the work it describes or is
+cut short by the close. Two guarantees, in `.pi/lib/claw/child.ts` and `extensions/claw/extension.ts`:
+
+- the registered tool declares `executionMode: "sequential"`, so if a batch reaches the runtime anyway the whole batch
+  is serialized (a per-tool override in Pi's `ToolDefinition`, honoured by `executeToolCalls`' `hasSequentialToolCall`);
+- the worker's `tool_call` preflight **refuses** a `claw_finish` that shares its assistant message with any other tool
+  call — and any call a tool issued on the model's behalf (`parentToolCallId`, codemode/`executeTool`). The refusal
+  records nothing and its reason tells the model to re-issue the finish alone. It fails closed: a finish whose batch
+  cannot be established from `ctx.sessionManager.getBranch()` is refused rather than recorded.
+
+Every other sibling in that batch still runs, so the model can read their results and then report by itself.
+Tests: `.pi/test/claw/finish-never-batched.test.ts` drives Pi's real `runAgentLoop`, including controls that measure
+the concurrent defect and the serialization.
+
 ## Status model
 
 | Status | Meaning |
 | --- | --- |
-| launching | run persisted; Hoja issue / tab in progress |
+| launching | run persisted; Hoja issue / tab in progress (a local run skips the issue) |
 | running | worker reported `started` |
 | idle | native turn settled with no `claw_finish`. Not a result; may be awaiting input or a permission |
 | awaiting_decision | the worker opened its own `ask_user_question` modal in its tab and the turn is suspended until a human answers or cancels there. Active, not a result |
@@ -89,7 +124,10 @@ continuing on NOT_MET; nothing in Claw limits the number of turns.
   when the launch fails — and to `runs/<run>.goal.json` when the task file is written. A task with no objective derives
   nothing and the run is recorded `unavailable` instead of guessing.
 - **Established after launch, never through the prompt.** The launch prompt is the `/upgrade` template wrapped around
-  `Read and execute your Claw task file in full: …` (`launchPrompt` in `spawn.ts`), byte-identical to what a user typing
+  `taskInstruction` (`spawn.ts`): `Your Claw task file is plain Markdown at <path>. Read it with the shell (for example
+  `sed -n '1,400p' <path>`) and execute it in full.` It names the shell because `Read` in this harness is the artifact
+  viewer (`readArtifact`), which accepts images, SVG and PDF only and refuses a Markdown file — the launch line and that
+  tool had drifted apart, so a worker's first action failed. The line is byte-identical to what a user typing
   `/upgrade <that line>` sends, so the worker first deepens its task and then runs it. It is built from the shared template
   (`.pi/lib/claw/upgrade-prompt.ts`), not sent as `/upgrade`: a positional prompt beginning with `/` is dispatched by Pi as
   a command, not as a turn, and the goal never rides it. `upgrade: false` on `claw_spawn`/`Agent` (persisted on the run)
@@ -396,6 +434,11 @@ See `docs/claw/e2e-evidence-2026-10-21.md` for run, Hoja, trigger and session ID
 - Inbox delivery is at-least-once in the crash window after persistence, and can drop an item in the dispatch-to-persist window. Exactly-once is not claimed.
 - A timed-out `claw_spawn` may still start a run; check `claw_list` before retrying.
 - Worker depth 1 is enforced by a `tool_call` block list (`WORKER_BLOCKED_TOOLS`); normal approval gates are unchanged.
+  A worker may use `Subagent` for in-session sub-agents. `Agent`, `Delegate`, `BackgroundTask`, `TaskOutput` and every
+  `claw_*` spawner stay blocked, so a worker cannot start another worker.
+- `claw_spawn` takes an optional `parent` (an existing Hoja identifier such as `HOJA-97`). The run's issue is created
+  with `parentId` set to that issue, so it is a sub-issue in the same team. The parent is looked up before any write:
+  an unknown or other-team parent refuses the spawn with nothing created, and the read-back must show the same parent.
 - The completion goal is judged by the worker's own provider. A judge provider error is a brake: the goal ends with
   status `error` (one notice), no further judge call is made, and the run keeps its own turn and still needs a truthful
   `claw_finish`. A goal that is never MET and is never reported keeps running by design: use `claw_cancel` to stop it.

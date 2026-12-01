@@ -104,10 +104,10 @@ export function findFlicker(frames: readonly TraceFrame[]): Flicker[] {
 		}
 		// The running turn is everything after the last user row or notice; its work must be the live line.
 		// Until the run's own user row arrives (just after agent_start), the last turn shown is the previous one.
-		const starts = f.rows.filter((r) => r[1] === "pi.user" || r[1] === "tern.notice").length;
+		const starts = f.rows.filter((r) => r[1] === "omp.user" || r[1] === "tern.notice").length;
 		if (!f.busy) startsAtIdle = starts;
 		if (f.busy && starts > startsAtIdle) {
-			const lastStart = f.rows.findLastIndex((r) => r[1] === "pi.user" || r[1] === "tern.notice");
+			const lastStart = f.rows.findLastIndex((r) => r[1] === "omp.user" || r[1] === "tern.notice");
 			for (const row of f.rows.slice(lastStart + 1)) {
 				if (row[1] === "tern.work") out.push({ kind: "settled-while-busy", id: row[0], role: row[1], at: f.at, detail: `${row[2]} after ${f.trigger}` });
 			}

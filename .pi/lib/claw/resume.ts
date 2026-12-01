@@ -180,19 +180,26 @@ function failResume(run: Run, priorStatus: Run["status"], reason: string): void 
  * Throws a caller-facing Error for every refusal and for a failed launch; the run record always says what happened.
  */
 export async function resumeRun(run: Run, deps: ResumeDeps): Promise<Run> {
-	const { store, hoja } = deps;
+	const { store } = deps;
 	const sessionExists = deps.sessionExists ?? fileExists;
 	const facts = { alive: deps.alive, identity: deps.identity, bootedAt: deps.bootedAt, live: deps.live, nowMs: deps.now().getTime() };
 	const refusal = resumeRefusal(run, { ...facts, sessionExists });
 	if (refusal) throw new Error(refusal);
-	// The issue is this run's identity: continuing a run whose issue was deleted would report work nobody can see.
-	try {
-		await hoja.readIssue(run.hoja!.issueId);
-	} catch (error) {
-		const missing = /not found/i.test((error as Error).message);
-		throw new Error(missing
-			? `run ${run.id}'s Hoja issue ${run.hoja!.identifier} no longer exists, so the resumed work would have nowhere to report; spawn a new run instead`
-			: `could not confirm run ${run.id}'s Hoja issue ${run.hoja!.identifier} is still there (${(error as Error).message}); resume refused until Hoja answers`);
+	// For a board-backed run the issue is its identity: continuing a run whose issue was deleted would report work nobody
+	// can see. A local run has no issue, so there is nothing to ask a board about; its record is the store that this
+	// function is reading from, which is exactly why it can be resumed. A run that DOES report to an issue is refused
+	// here when this daemon has no board, rather than resumed into a silent inability to report.
+	const ref = run.hoja;
+	if (ref) {
+		if (!deps.hoja) throw new Error(`run ${run.id} reports to Hoja issue ${ref.identifier}, but Hoja is not configured in this daemon (set HOJA_API_URL and HOJA_TOKEN); configure it, or cancel the run`);
+		try {
+			await deps.hoja.readIssue(ref.issueId);
+		} catch (error) {
+			const missing = /not found/i.test((error as Error).message);
+			throw new Error(missing
+				? `run ${run.id}'s Hoja issue ${ref.identifier} no longer exists, so the resumed work would have nowhere to report; spawn a new run instead`
+				: `could not confirm run ${run.id}'s Hoja issue ${ref.identifier} is still there (${(error as Error).message}); resume refused until Hoja answers`);
+		}
 	}
 	const sessionFile = run.sessionFile!;
 	const priorStatus = run.status;

@@ -1,49 +1,16 @@
 /**
- * Pi surface styles. The composer carries OMP's omp.editor / omp.composer.* roles
- * (composer-view.ts), so Tern's built-in omp-composer.css and omp-chat-reader.css
- * draw it; nothing here restyles it.
+ * Pi surface styles. The pane opens as omp's chat surface (`role: "omp.session"`, tsp.ts), and the transcript
+ * and composer carry omp's roles (omp.user / omp.assistant / omp.editor / omp.composer.* / omp.working), so
+ * Tern's built-in chat skin (Reader, Spine or Console) draws them: the sans UI face for prose, mono for code,
+ * the reader column and the composer's type scale. Nothing here restates those; only Pi's own `pi.*` roles
+ * are styled.
  *
- * Stick to the selector subset Tern supports (docs/reference/tern-site/styles/css.md):
- * no `:has()`, no `~` combinator, and no leading region element — a program sheet is
- * prefixed with `[data-scope]`, so `.sf-main > …` can never match and only buys a
- * `{"ev":"error","sheet":"composer"}` at startup.
- *
- * Text sizes follow the terminal font. Tern documents a 13px design zoomed by `font / 13`
- * (styles/variables.md §Surface grid metrics), but the Tern 0.9.5 Linux desktop view updates
- * `--sf-fs` to the terminal font without zooming, so a plain `px` size stays frozen there.
- * `calc(var(--sf-fs, 13px) * N / 13)` is exactly N px under the zoom (where `--sf-fs` reads
- * 13px) and follows the font where there is none — the form Tern's own picker sheet uses.
- * Tern's composer rules are plain px, so the composer text Pi shows is restated below with
- * the same design sizes. The `[data-scope]` prefix adds no specificity, so each restated rule
- * matches the specificity of Tern's chat-skin rule (via stable role ancestors) and wins by
- * coming later. Keep this a template literal without interpolation: `/reload` reads it from source.
+ * Tern 0.9.40 accepts `:has()` and `~` (`npm run lint:tern:self-test` proves it); a leading region element still never matches — a
+ * program sheet is prefixed with `[data-scope]`, so `.sf-main > …` only buys a `{"ev":"error"}`.
+ * The older `calc(var(--sf-fs, 13px) * N / 13)` sizes below predate 0.9.40's desktop zoom fix (plain px now
+ * zooms); keep this a template literal without interpolation: `/reload` reads it from source.
  */
 export const PI_COMPOSER_CSS = `
-.sf-col[data-role^='omp.editor'] [data-role='omp.composer.line'] > .sf-editor {
-  --sf-lh: calc(var(--sf-fs, 13px) * 22 / 13);
-  font-size: calc(var(--sf-fs, 13px) * 14 / 13);
-  line-height: calc(var(--sf-fs, 13px) * 22 / 13);
-}
-.sf-col[data-role^='omp.editor'] [data-role='omp.composer.line'] > .sf-editor.code { font-size: calc(var(--sf-fs, 13px) * 13 / 13); }
-[data-role='omp.composer.bar'] .sf-caption { font-size: calc(var(--sf-fs, 13px) * 12.5 / 13); }
-[data-role='omp.composer.bar'] .sf-row[data-role='omp.composer.model'],
-[data-role='omp.composer.bar'] .sf-row[data-role='omp.composer.effort'] { font-size: calc(var(--sf-fs, 13px) * 12.5 / 13); }
-[data-role='omp.composer.bar'] .sf-place,
-[data-role='omp.composer.bar'] .sf-place-dir,
-[data-role='omp.composer.bar'] .sf-place-sep,
-[data-role='omp.composer.bar'] .sf-place-leaf { font-size: calc(var(--sf-fs, 13px) * 11.5 / 13); }
-[data-role='omp.composer.bar'] .sf-status[data-role='omp.composer.extras'],
-[data-role='omp.composer.bar'] .sf-status[data-role='omp.composer.extras'] .sf-seg-t,
-[data-role='omp.composer.bar'] [data-role='omp.composer.usage'] { font-size: calc(var(--sf-fs, 13px) * 11.5 / 13); }
-[data-role='omp.composer.bar'] .sf-status[data-role='omp.composer.extras'] .sf-seg[data-tone] .sf-seg-t { font-size: calc(var(--sf-fs, 13px) * 11 / 13); }
-[data-role='omp.composer.context'] .sf-mt-lbl,
-[data-role='omp.composer.context'] .sf-mt-total { font-size: calc(var(--sf-fs, 13px) * 10 / 13); line-height: calc(var(--sf-fs, 13px) * 11 / 13); }
-[data-role='omp.composer.bar'] [data-role='omp.composer.send'] .kbd { font-size: calc(var(--sf-fs, 13px) * 13 / 13); }
-[data-role='omp.composer.bar'] [data-role='omp.composer.stop'] { font-size: calc(var(--sf-fs, 13px) * 12 / 13); }
-.sf-col[data-role='pi.assistant'] { gap: var(--sf-inner-gap); padding: 0 2px; }
-.sf-col[data-role='pi.assistant']:last-child .sf-md .md { font-family: var(--sans); }
-.sf-card[data-role='pi.user']:not(:first-child) { margin-top: 8px; }
-.sf-card[data-role='pi.user'] .sf-md .md { font-family: var(--sans); }
 [data-role='pi.ask'] [data-role='pi.ask.question'] { gap: 8px; margin-bottom: 16px; }
 [data-role='pi.ask'] [data-role='pi.ask.option'] {
   border: 1px solid var(--l2);
@@ -150,8 +117,6 @@ export const PI_COMPOSER_CSS = `
 [data-role='tasks.call'] { font-family: var(--tv-font, var(--mono)); }
 [data-role='tasks.body'] { gap: 3px; padding: 4px 2px; }
 [data-role='tasks.state'] { color: var(--t3); font-size: calc(var(--sf-fs, 13px) * 10 / 13); padding: 2px 4px 0; }
-/* The composer's Background button: the bar's other facts are clickable too, so it takes the pointer. */
-[data-role='omp.composer.background'] { cursor: pointer; }
 /* Running background work, as one pulse in the bar. No card, no ring: a blue spinner Tern clocks itself,
    the count, and the newest job's name only while the pointer or the keyboard is on it. The sheet owns
    every bit of visibility, so nothing here needs a frame from Pi. */

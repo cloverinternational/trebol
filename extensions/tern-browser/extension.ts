@@ -3,6 +3,7 @@ import { createOwnership, realDeps, runTern, ternToolFor } from "../../.pi/lib/t
 import { detectBackendSync } from "../../.pi/lib/panes/install-probe.ts";
 import { opsFor, runPaneOp } from "../../.pi/lib/panes/dispatch.ts";
 import { createHerdrBackend } from "../../.pi/lib/panes/herdr.ts";
+import { WHITEBOARD_TOOL, realDeps as whiteboardDeps, runWhiteboard } from "../../.pi/lib/tern/whiteboard.ts";
 
 const error = (e: unknown) => ({ content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }], isError: true, details: {} });
 
@@ -24,6 +25,21 @@ export default function ternExtension(pi: any) {
 					? await runPaneOp(p, herdr, owned)
 					: await runTern(p, realDeps(process.env, signal));
 				return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], details: result };
+			} catch (e) {
+				return error(e);
+			}
+		},
+	}));
+	// Whiteboards are a native Tern block; herdr has none, so the tool exists only on Tern.
+	if (detected.backend !== "tern") return;
+	pi.registerTool(withDefaultToolRenderer({
+		...WHITEBOARD_TOOL,
+		async execute(_id: string, p: any, signal: AbortSignal | undefined) {
+			try {
+				const result = await runWhiteboard(p, whiteboardDeps(process.env, signal));
+				const content: any[] = [{ type: "text", text: result.text }];
+				if (result.image) content.push({ type: "image", data: result.image.data, mimeType: result.image.mimeType });
+				return { content, details: result.details };
 			} catch (e) {
 				return error(e);
 			}

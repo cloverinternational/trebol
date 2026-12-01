@@ -121,6 +121,8 @@ if (pulse && box("[data-role='omp.composer.extras']")) {
 // The reveal itself is :hover/:focus-within, which `ctl` cannot synthesise. Force the name visible with the
 // same declaration the sheet applies on hover, so its real box and type can be measured.
 shot("work-pulse");
+// The bar's own height at rest: the chat skin (omp.session) sizes it, so the reveal is compared with that.
+const barAtRest = box("[data-role='omp.composer.bar']");
 const forceFile = join(dir, "force.css");
 writeFileSync(forceFile, `[data-role='pi.composer.work'] [data-role='pi.composer.work.now'] { display: inline; }\n`);
 ctl(`css work-force ${forceFile}`);
@@ -132,7 +134,7 @@ const barAfterReveal = box("[data-role='omp.composer.bar']");
 if (isHidden(nameShown)) failure.push("the revealed name has no box");
 else {
 	if (nameStyle && parseFloat(nameStyle.fontSize) > 11) failure.push(`the revealed name is too large (${nameStyle.fontSize})`);
-	if (barAfterReveal && dock && barAfterReveal[3] !== 24) failure.push(`revealing the name grows the bar (${barAfterReveal[3]}px)`);
+	if (barAfterReveal && barAtRest && dock && Math.abs(barAfterReveal[3] - barAtRest[3]) > 0.5) failure.push(`revealing the name grows the bar (${barAtRest[3]} → ${barAfterReveal[3]}px)`);
 	// Sibling text nodes are laid flush, so the name must space itself or it paints over the count.
 	if (countText && nameShown[0] < countText[0] + countText[2]) failure.push(`the revealed name overlaps the count (${nameShown[0]} < ${countText[0] + countText[2]})`);
 }

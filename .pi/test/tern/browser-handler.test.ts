@@ -2,10 +2,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import ternExtension from "../../../extensions/tern-browser/extension.ts";
 
 // Captures the tool the real extension registers, so the test drives the registered execute handler.
-function registeredTool() {
-	let tool: any;
-	ternExtension({ registerTool: (t: any) => (tool = t) } as any);
-	return tool;
+// The extension also registers `whiteboard` on the native runtime, so pick the tool by name.
+function registeredTool(name = "tern") {
+	const tools: any[] = [];
+	ternExtension({ registerTool: (t: any) => tools.push(t) } as any);
+	return tools.find((t) => t.name === name);
 }
 
 describe("registered tern tool handler", () => {

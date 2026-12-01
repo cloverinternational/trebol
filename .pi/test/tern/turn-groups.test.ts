@@ -43,7 +43,7 @@ describe("turn grouping in the Tern transcript", () => {
 		expect(stepsOf(live).map((r) => [r.id, r.p?.status])).toEqual([["t-a", "done"], ["t-b", "running"]]);
 		expect(typeof stepsOf(live)[1]?.p?.age).toBe("number");
 		// The head names the newest running call, not the prompt.
-		expect(live.p).toMatchObject({ text: "1 running · echo", target: "echo" });
+		expect(live.p).toMatchObject({ title: "1 running", target: "echo" });
 		p.setGroupCollapsed(live.id, true);
 		const folded = p.nodes()[1]!;
 		expect(folded).toMatchObject({ k: "tool", p: { role: "tern.work-live", collapsed: true } });
@@ -69,7 +69,8 @@ describe("turn grouping in the Tern transcript", () => {
 		const nodes = p.nodes();
 		expect(nodes.filter((n) => n.p?.role === "tern.work" || n.p?.role === "tern.work-live").map((n) => n.p?.role)).toEqual(["tern.work", "tern.work-live"]);
 		expect(nodes.find((n) => n.p?.role === "tern.work")?.p?.target).toBe("echo");
-		expect(nodes.find((n) => n.p?.role === "tern.work-live")?.p?.text).toBe("1 running · echo");
+		const live = nodes.find((n) => n.p?.role === "tern.work-live");
+		expect([live?.p?.title, live?.p?.target]).toEqual(["1 running", "echo"]);
 	});
 
 	it("an aborted turn reads Interrupted live and on restore, even when every step had finished", () => {

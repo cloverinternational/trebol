@@ -591,8 +591,8 @@ group("HojaClient write surface", () => {
 	});
 
 	it("looks a reused issue up by identifier with variables and reads the hierarchy back", async () => {
-		const lookup = respond({ issues: { nodes: [{ id: "i9", identifier: "TREBOL-9" }] } });
-		expect(await lookup.client.findIssueByIdentifier("TREBOL-9")).toEqual({ id: "i9", identifier: "TREBOL-9" });
+		const lookup = respond({ issues: { nodes: [{ id: "i9", identifier: "TREBOL-9", team: { id: "t-9" } }] } });
+		expect(await lookup.client.findIssueByIdentifier("TREBOL-9")).toEqual({ id: "i9", identifier: "TREBOL-9", teamId: "t-9" });
 		expect(lookup.calls[0].variables).toEqual({ first: 2, filter: { identifier: { eq: "TREBOL-9" } } });
 		expect(lookup.calls[0].query).not.toContain("TREBOL-9");
 
