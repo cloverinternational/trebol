@@ -60,6 +60,26 @@ For the shipped design the median fresh input was 13,902 tokens, cached input 28
 12,310, over 7 model turns. By stratum: T +0.135 [+0.053, +0.219]; M +0.030 [-0.057, +0.158],
 insufficient data.
 
+## Confirmatory test of the shipped subagent (preregistered)
+
+`PREREG-confirm.md`, committed before the gold was judged; the verified set's hash was committed
+before either system ran. Fresh queries from the unused dev split: 84 (66 T, 18 M), 103 gold pairs,
+36 query sessions; second-pass kappa 0.626 [0.429, 0.799]. One hypothesis, 95% intervals.
+
+| n = 84 | ranker | shipped subagent |
+|---|---|---|
+| session nDCG@10 | 0.684 | 0.819 |
+| recall@5 / @10 | 0.869 / 0.929 | 0.917 / 0.940 |
+| entry nDCG@10 | 0.081 | 0.163 |
+| gold entry shown in its session's top 3 | 16 of 78 | 24 of 79 |
+
+Difference in session nDCG@10: **+0.135**, 95% CI [+0.075, +0.195] over queries and
+[+0.053, +0.203] over sessions. Both exclude zero: **confirmed**. The subagent submitted on 84 of
+84 runs (81 with entries, 3 "nothing found"); median 10.8 s, 90th percentile 15.4 s, median fresh
+input 12,325 tokens, cached 35,584, output 1,685. By stratum, without decisions: T +0.153
+[+0.087, +0.224]; M +0.066 [-0.056, +0.186] on 18 queries, which cannot settle anything.
+For reference the shipped default ranker (prose fields, no phrase tier) scores 0.732 here.
+
 ## Checks
 
 - Index equivalence: the indexed exact matcher returned the same results as the old code with an
@@ -86,7 +106,18 @@ insufficient data.
   to earlier work without naming a tool (`tools/e2e/history-search-unprompted.mjs`,
   `clover-plexus/glm-5p3-flash`): HistorySearch called in 6 of 6, correct answer in 6 of 6,
   `memory_history` also called in 5, raw session files read in 0, median 12 s. One model, six
-  synthetic tasks, one run each.
+  synthetic tasks, one run each. Repeated with ten such prompts and four control prompts that
+  refer to no earlier work, two runs each: HistorySearch called for 20 of 20 referring prompts,
+  20 of 20 answered correctly, `memory_history` also called in 16, raw session files read in 0;
+  HistorySearch called for 0 of 8 control prompts; median 11 s. A second model could not be
+  measured: at the time of the run the gateway had no healthy target for
+  `clover-plexus-anthropic/claude-haiku-5-5` (28 of 28 runs errored before the model answered), nor
+  for `claude-opus-5-5`, `sol` or `gpt-54-mini`, and `deepinfer` refused the connection. So this
+  remains a one-model result on synthetic tasks.
+- `/reload`, typed into Pi's terminal UI in a pseudo-terminal (`tools/e2e/hook-state-reload.py`):
+  a hook toggle survives it and the hook engine keeps running (76 executions before, 153 after, four
+  hook-state entries totalling 5.2 KB). The same script on the code from before the turn-counter
+  fix: 76 before, 77 after.
 - Latency, all-workspace ranked query, subagent off: index build plus first query 3.0 s; warm
   median 196 ms; tier page cache dropped 246 ms; under `CPUQuota=50%`, `MemoryMax=1G` 519 ms warm
   and 9.0 s for a build from scratch with the raw files' page cache dropped. Index 87 MB on disk
@@ -107,7 +138,8 @@ insufficient data.
 
 ## Deviations from the preregistration
 
-1. The shipped subagent is a different design from the one preregistered; see above.
+1. The shipped subagent is a different design from the one preregistered in `PREREG.md`; its sealed-set
+   numbers are post hoc. The confirmatory test above was preregistered separately and is not.
 2. After the sealed run, documents for the history tools' own calls were excluded and redaction
    was widened. Re-running the arms changed no reported metric at three decimals; session order
    was identical for 97 of 119 queries.
