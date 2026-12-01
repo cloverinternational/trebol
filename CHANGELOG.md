@@ -4,6 +4,14 @@ Release metadata is kept in `package.json`, `update-manifest.json`, and this fil
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-01
+
+### Fixed
+
+- Hoja comments (`HojaClient.comment`, used by hoja-mode's lifecycle and claw runs) send
+  `commentCreate(input: { taskId, body })`, the ADR-007 P8 name. The deprecated `issueId` member is a temporary
+  server alias that will be removed; no Trebol call now depends on it.
+
 ## [0.11.1] - 2026-12-01
 
 ### Highlights
