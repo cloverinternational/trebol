@@ -38,3 +38,11 @@ single-hypothesis test of the shipped design on queries it has never been run on
   shipped default ranker (prose fields, no phrase tier) for reference.
 - **Power.** With a paired-difference SD of 0.35 (0.30 observed on the sealed set), 80% power and a
   two-sided 5% level, the minimum detectable effect is 0.11 at n = 80 and 0.14 at n = 50.
+
+## Verified set (recorded before any system was run on it)
+
+84 queries (66 T, 18 M), 103 gold pairs, 36 query sessions. Judged relevant: T 66/116, M 37/138;
+decoys T 8/29, M 0/10. Blind second pass on 70 items: relevant-vs-not agreement 57/70, Cohen's
+kappa 0.626 [0.429, 0.799]. `gold-confirm-verified.json` sha256
+`a537f8a2c5cfdc776988c78c7cc8d27968ea8403d0ec841e9729eca15e1f3a04`. At n = 84 the minimum detectable
+effect under the stated assumptions is 0.11 (0.16 if the 36 sessions are the effective sample).
