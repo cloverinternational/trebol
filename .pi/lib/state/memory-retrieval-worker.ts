@@ -15,13 +15,18 @@ export default function memoryRetrievalWorker(pi: any) {
   const read = new Set<string>();
   // Opt-in fixture trace: metadata only, colocated with the ephemeral receipt.
   // No card bodies, answer prose, arbitrary paths, or model-visible telemetry.
+  // The budget must cover one browse plus a read per offered card and the final
+  // select; a flat 8 was exhausted on 8+ card snapshots, so the model read every
+  // card and then could not submit, and the parent reported "ended without
+  // submitting a selection" for an answer it had already reasoned out.
+  const budget = input.cards.length + 3;
   const traceKey = (key: unknown) => typeof key === "string" && /^m\d{1,2}$/.test(key) ? key : "[invalid]";
   const trace = (event: { tool: string; key?: string; keys?: string[]; accepted?: boolean; supported?: boolean; error?: string }) => {
-    if (process.env.PI_SWARM_MEMORY_RETRIEVAL_TRACE !== "1" || calls > 8) return;
+    if (process.env.PI_SWARM_MEMORY_RETRIEVAL_TRACE !== "1" || calls > budget) return;
     try { appendFileSync(`${receipt}.trace.jsonl`, JSON.stringify({ sequence: calls, ...event }) + "\n", { flag: "a", mode: 0o600 }); }
     catch { /* diagnostics must not change selection behavior */ }
   };
-  const gate = () => { if (++calls > 8) throw new Error("Memory retrieval tool budget exhausted"); };
+  const gate = () => { if (++calls > budget) throw new Error("Memory retrieval tool budget exhausted"); };
   const out = (value: unknown) => ({ content: [{ type: "text", text: JSON.stringify(value) }], details: {} });
   pi.on?.("session_start", () => pi.setActiveTools?.(["memory_browse", "memory_read", "memory_select"]));
   pi.on?.("tool_call", (event: any) => {

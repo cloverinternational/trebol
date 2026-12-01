@@ -8,6 +8,7 @@ import { promoteGlobalKnowledge } from "../../.pi/lib/state/knowledge-promotion.
 import { withDefaultToolRenderer } from "../../packages/runtime/core/src/tool-renderer.ts";
 import { selectTaskMemory } from "../../.pi/lib/context/memory-agent.ts";
 import { handoffMemory } from "../../.pi/lib/context/memory-handoff.ts";
+import { memoryModelHint, modelId, resolveMemoryModel, type MemoryModelPurpose } from "../../.pi/lib/state/memory-model.ts";
 import { anchorEvidence, shownRecord, type EvidenceCache } from "../../.pi/lib/state/answer-evidence.ts";
 import { memoryLookupText, renderMemoryHistoryCall, renderMemoryHistoryResult } from "../../.pi/lib/state/memory-history-presentation.ts";
 
@@ -143,17 +144,27 @@ export default function memoryHistoryExtension(pi: any): void {
   let scope = scopeOf();
   let sessionEntries: unknown[] = [];
   let generation = 0;
-  let sessionModel: any;
+  let sessionModel: string | undefined;
+  let sessionCtx: any;
   pi.on?.("session_start", (_event: any, ctx: any) => {
     generation++;
+    sessionCtx = ctx;
     cwd = ctx?.cwd ?? process.cwd();
-    sessionModel = ctx?.model;
+    sessionModel = modelId(ctx?.model);
     const session = ctx?.sessionManager?.getSessionFile?.() ?? ctx?.sessionManager?.sessionFile ?? "current";
     scope = scopeOf({ workspace: cwd, session: String(session) }, cwd);
     sessionEntries = ctx?.sessionManager?.getEntries?.() ?? [];
     history.load(sessionEntries.map((e: any) => e.type === "custom" ? { type: e.customType, data: e.data } : e));
   });
+  // Keep the fallback current when the user switches model mid-session.
+  pi.on?.("model_select", (event: any) => { sessionModel = modelId(event?.model) ?? sessionModel; });
   pi.on?.("session_shutdown", () => { generation++; });
+  /** Env override, then `memory.<purpose>Model`/`memory.model` settings, then the active model. */
+  const resolveModel = (purpose: MemoryModelPurpose): string | undefined => {
+    let settings: unknown;
+    try { settings = pi.getSettings?.(); } catch { settings = undefined; }
+    return resolveMemoryModel({ purpose, settings, sessionModel: modelId(sessionCtx?.model) ?? sessionModel }).model;
+  };
   pi.on?.("before_agent_start", (event: any) => {
     if (!(pi.getActiveTools?.() ?? []).includes("memory_history")) return;
     const guidance = "<memory_workflow>For each new substantive project task or question about this project, call memory_history search with scope all before investigating or editing. Query with the distinctive words of the task (identifiers, error codes, file names, component names); results are ranked, so extra words are fine and no single word must match. This is an explicit visible tool lookup. Empty results are valid. Get relevant records and inspect their cited evidence before relying on them; candidates are leads, not established facts. After establishing a useful durable fact or decision, search for duplicates and remember or correct it with evidence in the appropriate project scope. Do not manufacture writes, save routine progress, or repeat the same lookup every turn. For greetings and simple acknowledgments no lookup is needed.</memory_workflow>";
@@ -173,16 +184,18 @@ export default function memoryHistoryExtension(pi: any): void {
       } catch (error) { if (ownGeneration === generation) ctx.ui?.notify?.(error instanceof Error ? error.message : "Promotion failed", "warning"); }
     },
   });
-  pi.registerTool?.(withDefaultToolRenderer({ name: "memory_history", label: "Memory History", description: `Recall and enrich durable redacted memory. Use operation=ask with a natural-language query to have a read-only memory agent answer using cited scoped records; no evidence yields no answer. Use operation=recall to retrieve source cards without an answer. To pass an explicit 'remember that' request to the memory reviewer, use operation=offer with text, source and cited evidence in repository/worktree scope; it stores only a candidate and acknowledges indexing. ${MEMORY_KNOWLEDGE_GUIDANCE} ${MEMORY_SCOPE_GUIDANCE} Search before saving to avoid duplicates. Include evidence references; exclude secrets and raw transcripts. Defaults to repository scope. Search scope all includes repository/worktree/global. Use search with status candidate to find pending knowledge, then get by id to inspect its full evidence. Review source evidence and later corrections before using correct to mark a candidate verified; leave unsupported claims pending. Writes default to candidate; verified records require evidence references. A record is shown as verified only while every reference resolves at read time and at least one is anchored: file#Lx-Ly or file.md#Heading in this worktree whose text is unchanged since it was saved, or a session entry (<session>.jsonl#<entryId>, a user message or tool result in the Pi session directory) whose text contains the quote you give (20+ characters). A bare path only has to exist; URLs and prose never resolve. Otherwise the record is listed as candidate with a verification note. Resolving evidence is not proof the claim is true. correct/delete require id and expectedRevision. Agent tool calls cannot write global memory. Ask the user to review an existing verified record with /memory-promote repository|worktree ID [namespace]; global reads remain available.`, parameters: { ...schema, properties: { ...schema.properties, scope: { type: "string", enum: ["repository", "worktree", "global", "session", "all"] } } }, renderShell: "self", renderCall: renderMemoryHistoryCall, renderResult: renderMemoryHistoryResult, async execute(_id: string, params: any, signal?: AbortSignal) {
+  pi.registerTool?.(withDefaultToolRenderer({ name: "memory_history", label: "Memory History", description: `Recall and enrich durable redacted memory. Use operation=ask with a natural-language query to have a read-only memory agent answer using cited scoped records; no evidence yields no answer. Use operation=recall to retrieve source cards without an answer. To pass an explicit 'remember that' request to the memory reviewer, use operation=offer with text, source and cited evidence in repository/worktree scope; it stores only a candidate and acknowledges indexing. ${MEMORY_KNOWLEDGE_GUIDANCE} ${MEMORY_SCOPE_GUIDANCE} Search before saving to avoid duplicates. Include evidence references; exclude secrets and raw transcripts. Defaults to repository scope. Search scope all includes repository/worktree/global and the session store. Use search with status candidate to find pending knowledge, then get by id to inspect its full evidence. Review source evidence and later corrections before using correct to mark a candidate verified; leave unsupported claims pending. Writes default to candidate; verified records require evidence references. A record is shown as verified only while every reference resolves at read time and at least one is anchored: file#Lx-Ly or file.md#Heading in this worktree whose text is unchanged since it was saved, or a session entry (<session>.jsonl#<entryId>, a user message or tool result in the Pi session directory) whose text contains the quote you give (20+ characters). A bare path only has to exist; URLs and prose never resolve. Otherwise the record is listed as candidate with a verification note. Resolving evidence is not proof the claim is true. correct/delete require id and expectedRevision. Agent tool calls cannot write global memory. Ask the user to review an existing verified record with /memory-promote repository|worktree ID [namespace]; global reads remain available.`, parameters: { ...schema, properties: { ...schema.properties, scope: { type: "string", enum: ["repository", "worktree", "global", "session", "all"] } } }, renderShell: "self", renderCall: renderMemoryHistoryCall, renderResult: renderMemoryHistoryResult, async execute(_id: string, params: any, signal?: AbortSignal) {
     try {
       if (!["remember", "offer", "search", "recall", "ask", "replay", "migrate", "correct", "delete", "get"].includes(params.operation)) throw new Error("Unknown memory operation");
       const selectedScope = params.scope ?? "repository";
       if (!["repository", "worktree", "global", "session", "all"].includes(selectedScope)) throw new Error("Invalid memory scope");
       if (params.operation === "offer") {
         if (selectedScope !== "repository" && selectedScope !== "worktree") throw new Error("Offer requires repository or worktree scope");
+        const reviewModel = resolveModel("review");
+        if (!reviewModel) throw new Error(memoryModelHint("review"));
         const answer = await handoffMemory({ pi, cwd, text: params.text, scope: selectedScope, namespace: params.namespace,
           kind: params.kind, tags: params.tags, source: params.source, evidence: params.evidence,
-          model: process.env.PI_SWARM_MEMORY_REVIEW_MODEL || sessionModel || "clover-plexus/luna",
+          model: reviewModel,
           signal, generation, currentGeneration: () => generation });
         return { content: [{ type: "text", text: JSON.stringify(answer) }], details: answer };
       }
@@ -192,7 +205,7 @@ export default function memoryHistoryExtension(pi: any): void {
         const manager = (globalThis as any)[Symbol.for("pi-swarm-task-manager")];
         const focused = manager?.snapshot?.().tasks?.find((task: any) => task.status === "in_progress" && task.active);
         const task = focused ? `${focused.subject}. ${(focused.questions ?? []).map((q: any) => q.text).join(" ")}` : "No focused task available";
-        const model = process.env.PI_SWARM_MEMORY_RETRIEVAL_MODEL || sessionModel || "clover-plexus/luna";
+        const model = resolveModel("retrieval");
         const scopes = selectedScope === "all" ? ["repository", "worktree", "global"] : [selectedScope];
         const answer = await selectTaskMemory({ pi, cwd, query: String(params.query ?? ""), task, model, mode: params.mode ?? "topical",
           namespace: params.namespace ?? "default", scopes: scopes as any, status: params.status,
@@ -241,7 +254,20 @@ export default function memoryHistoryExtension(pi: any): void {
           openKnowledgeStore({ cwd, scope: selectedScope, root: sharedMemoryRoot(), namespace }).delete(params.id, params.expectedRevision);
           return { content: [{ type: "text", text: JSON.stringify({ knowledge: [], legacy: [] }) }], details: {} };
         }
-        const legacy = searchShared(cwd, params.operation === "replay" ? "" : params.query ?? "", scopes as any, limit, namespace).map(record => ({ ...record, status: "unverified", verified: false, source: "legacy-shared-memory" }));
+        const legacyQuery = params.operation === "replay" ? "" : params.query ?? "";
+        // Session records live in the legacy session store that remember/replay
+        // use, not under the repository/worktree/global directories searchShared
+        // scans. scope=all merges both stores, newest first, under the same
+        // response cap, so a record just written with scope=session is visible
+        // to the same search.
+        const sessionLegacy = selectedScope === "all"
+          ? (params.operation === "replay" ? history.replay({ ...scope, namespace }) : history.search(legacyQuery, { ...scope, namespace }, limit))
+            .map(record => ({ ...record, status: "unverified", verified: false, source: "legacy-session-memory" }))
+          : [];
+        const legacy = [
+          ...searchShared(cwd, legacyQuery, scopes as any, limit, namespace).map(record => ({ ...record, status: "unverified", verified: false, source: "legacy-shared-memory" })),
+          ...sessionLegacy,
+        ].sort((left, right) => right.createdAt.localeCompare(left.createdAt)).slice(0, limit);
         return { content: [{ type: "text", text: JSON.stringify({ knowledge: knowledge.slice(0, limit), legacy, scanLimitPerScope: null, ...(ranked ? { ranking: ranked.mode, ...(ranked.embedError ? { embedError: ranked.embedError } : {}) } : {}), ...(skipped.length ? { unreadableEvents: skipped.slice(0, 20) } : {}) }) }], details: {} };
       }
       if (params.operation === "remember") {
@@ -262,6 +288,8 @@ export default function memoryHistoryExtension(pi: any): void {
         for (const entry of migrated) pi.appendEntry?.(MEMORY_ENTRY_TYPE, entry.data);
         return { content: [{ type: "text", text: JSON.stringify(migrated) }], details: {} };
       }
+      // Session scope is the legacy session-entry store written by remember and
+      // read by replay, so search must query the same store.
       const result = params.operation === "replay" ? history.replay(requested) : history.search(params.query ?? "", requested, params.limit ?? 20);
       return { content: [{ type: "text", text: JSON.stringify(result) }], details: {} };
     } catch (error) { return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: {} }; }
