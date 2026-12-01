@@ -1,8 +1,8 @@
-// Intentionally invokes the implementation for isolated retrieval experiments; production index/toggle loading is covered by tools/install/check-load.mjs.
 #!/usr/bin/env node
+// Intentionally invokes the implementation for isolated retrieval experiments; production index/toggle loading is covered by tools/install/check-load.mjs.
 // Real registered tool -> real isolated Pi child. Synthetic temporary records only.
 // Run: ./node_modules/.bin/vite-node tools/experiments/memory-retrieval/live-answer.mjs
-import {cpSync,existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {cpSync,existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {spawn} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
@@ -13,12 +13,15 @@ mkdirSync(output,{recursive:true});
 process.env.PI_SWARM_MEMORY_DIR=join(root,'store');
 const dir=join(root,'workspace');
 try {
- mkdirSync(join(dir,'extensions/memory-history'),{recursive:true});mkdirSync(join(dir,'packages/runtime/core/src'),{recursive:true});
+ mkdirSync(join(dir,'extensions/memory-history'),{recursive:true});
+ // .pi/lib imports package sources by relative path and those import workspace packages, so the copy needs both trees.
+ symlinkSync(join(cwd,'packages'),join(dir,'packages'));symlinkSync(join(cwd,'node_modules'),join(dir,'node_modules'));
  cpSync(join(cwd,'.pi/lib'),join(dir,'.pi/lib'),{recursive:true});
  cpSync(join(cwd,'extensions/memory-history/extension.ts'),join(dir,'extensions/memory-history/extension.ts'));
- cpSync(join(cwd,'packages/runtime/core/src/tool-renderer.ts'),join(dir,'packages/runtime/core/src/tool-renderer.ts'));
+ // "verified" is shown only while every evidence reference still resolves, so the fixture cites a real heading.
+ writeFileSync(join(dir,'facts.md'),'# Synthetic facts\n\n## Fixture\n\nRecords in this store are synthetic.\n');
  const {openKnowledgeStore}=await import(pathToFileURL(join(dir,'.pi/lib/state/knowledge-store.ts')));
- const save=(id,text,scope='repository',status='verified')=>openKnowledgeStore({cwd:dir,scope}).put({id,text,status,kind:'fact',source:'synthetic-e2e',evidence:status==='verified'?[{ref:'synthetic:fixture'}]:[]});
+ const save=(id,text,scope='repository',status='verified')=>openKnowledgeStore({cwd:dir,scope}).put({id,text,status,kind:'fact',source:'synthetic-e2e',evidence:status==='verified'?[{ref:'facts.md#Fixture',quote:'## Fixture'}]:[]});
  save('orion','Orion stores invoices in PostgreSQL.');save('phoenix','Phoenix stores invoices in SQLite.');save('secret','Orion stores invoices in MongoDB.','worktree');save('draft','Orion stores invoices in MariaDB.','repository','candidate');
  const hooks=new Map(),tools=new Map();let childCalls=0,childTrace=null;
  const pi={on:(name,fn)=>hooks.set(name,fn),registerTool:t=>tools.set(t.name,t),exec:(command,args,opts)=>new Promise((resolve,reject)=>{
