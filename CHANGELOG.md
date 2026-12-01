@@ -4,6 +4,42 @@ Release metadata is kept in `package.json`, `update-manifest.json`, and this fil
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-01
+
+### Highlights
+
+- The memory consultation child (`memory_history` recall, ask and candidate review) runs on your session's model, or the one you configure. It no longer falls back to a hardcoded `clover-plexus/luna`
+- The search subagent that HistorySearch runs by default passed a separately preregistered confirmatory test on fresh queries
+
+### Changed
+
+- Memory child model: `PI_SWARM_MEMORY_RETRIEVAL_MODEL` / `PI_SWARM_MEMORY_REVIEW_MODEL`, then
+  `memory.retrievalModel` / `memory.reviewModel` / `memory.model` in settings, then the session's active model
+  (`.pi/lib/state/memory-model.ts`). Background candidate review skips when no model is known.
+- `memory_history` search refuses a query over 500 characters, as recall and ask already did, naming the actual
+  length; the limit is in the tool schema. When the focused task passed to recall/ask is cut to 1600 characters,
+  the result says so.
+- The memory child's tool budget is one browse, one read per offered card and the select. A flat limit of 8 ran
+  out on snapshots of 8 or more cards before it could submit.
+- `memory_history` search with `scope=all`, and session scope, read the session store that `remember` and
+  `replay` use.
+
+### Fixed
+
+- A provider error, timeout or crash in the memory child is reported as that, not as the model failing to call
+  `memory_select`.
+- A session `Model` object no longer reaches the memory child as `[object Object]`.
+
+### Evaluation and checks
+
+- Confirmatory test of the shipped search subagent (`tools/experiments/history-search/PREREG-confirm.md`,
+  results in `RESULTS.md`): 84 fresh queries, session nDCG@10 0.819 against 0.684 for the ranker alone,
+  difference +0.135 with a 95% interval of +0.075 to +0.195; it submitted a result on all 84.
+- New live checks through real Pi: `tools/e2e/hook-state-reload.py` (a real `/reload` typed into the terminal
+  UI), `history-search-unprompted.mjs` (does a real model reach for HistorySearch without being told to),
+  `memory-ask-live.mjs`, and a live-subagent arm in `history-search-ab.mjs`.
+- `tools/experiments/memory-retrieval/live-answer.mjs` runs again.
+
 ## [0.11.0] - 2026-12-01
 
 ### Highlights
