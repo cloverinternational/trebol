@@ -13,7 +13,27 @@ import { fileURLToPath } from "node:url";
 /** Package-owned worker, resolved from this module (as memory-maintenance-runner does). */
 export const RETRIEVAL_WORKER = fileURLToPath(new URL("../state/memory-retrieval-worker.ts", import.meta.url));
 
-const MAX_CARDS = 12, MAX_RETURN = 5, MAX_TASK_CHARS = 1600, MAX_QUERY_CHARS = 500;
+export const MAX_CARDS = 12, MAX_RETURN = 5, MAX_TASK_CHARS = 1600, MAX_QUERY_CHARS = 500;
+
+/**
+ * One query-length rule for every operation that takes a `query` (search, recall,
+ * ask), so the same text is accepted or refused everywhere instead of only in the
+ * two that happen to build a model prompt. Empty is not a fault here: `search`
+ * with no query is a legitimate list request. The message names the real length
+ * so a caller can shorten by the right amount without guessing.
+ */
+export function queryLengthFault(query: string, limit = MAX_QUERY_CHARS): string | undefined {
+  const text = typeof query === "string" ? query : String(query ?? "");
+  if (text.length <= limit) return undefined;
+  return `Query is ${text.length} characters; the limit is ${limit}. Shorten it, or split it into focused lookups.`;
+}
+
+/** Why the focused task was shortened before it reached the child, if it was. */
+export function taskTruncationWarning(task: string): string | undefined {
+  return typeof task === "string" && task.length > MAX_TASK_CHARS
+    ? `Task context was truncated to ${MAX_TASK_CHARS} characters for the retrieval prompt.`
+    : undefined;
+}
 const READ_TOOLS = ["memory_browse", "memory_read", "memory_select"] as const;
 const diagnostic = (status: string, reason: string, answerRequired = false) => ({ status, knowledge: [], ...(answerRequired ? { answer: "", references: [] } : {}), reason: reason.slice(0, 240), availableTools: READ_TOOLS });
 
@@ -145,7 +165,9 @@ export async function selectTaskMemory(input: {
   consult?: typeof consultWithPi;
 }) {
   if (input.signal?.aborted) return { status: "cancelled", knowledge: [], ...(input.answerRequired ? { answer: "", references: [] } : {}), reason: "Query cancelled" };
-  if (!input.query?.trim() || input.query.length > MAX_QUERY_CHARS) return { status: "invalid-query", knowledge: [], ...(input.answerRequired ? { answer: "", references: [] } : {}), reason: "Provide a task-relevant query of at most 500 characters" };
+  if (!input.query?.trim()) return { status: "invalid-query", knowledge: [], ...(input.answerRequired ? { answer: "", references: [] } : {}), reason: "Provide a task-relevant query" };
+  const queryFault = queryLengthFault(input.query);
+  if (queryFault) return { status: "invalid-query", knowledge: [], ...(input.answerRequired ? { answer: "", references: [] } : {}), reason: queryFault };
   if (input.mode !== undefined && input.mode !== "topical" && input.mode !== "task") return diagnostic("invalid-mode", "Recall mode must be topical or task", input.answerRequired);
   const mode = input.mode ?? "topical";
   if (input.limit !== undefined && (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > 12)) return diagnostic("invalid-limit", "Recall limit must be an integer from 1 to 12", input.answerRequired);
@@ -177,7 +199,8 @@ export async function selectTaskMemory(input: {
   const value: any = consulted.value;
   const fault = selectionFault(value, cards, maxReturn, input.answerRequired === true);
   if (fault) return diagnostic("invalid-selection", fault, input.answerRequired);
-  if (!value.supported) return { status: "no-result", knowledge: [], ...(input.answerRequired ? { answer: "", references: [] } : {}), note: value.note.slice(0, 400), reason: "Memory agent found no supporting evidence", availableTools: READ_TOOLS, untrusted: true };
+  const taskWarning = taskTruncationWarning(input.task);
+  if (!value.supported) return { status: "no-result", knowledge: [], ...(input.answerRequired ? { answer: "", references: [] } : {}), note: value.note.slice(0, 400), reason: "Memory agent found no supporting evidence", availableTools: READ_TOOLS, untrusted: true, ...(taskWarning ? { warnings: [taskWarning] } : {}) };
   const used = new Set<string>();
   const knowledge: typeof search.evidence = [];
   for (const one of value.selected) {
@@ -192,5 +215,5 @@ export async function selectTaskMemory(input: {
   }
   if (input.signal?.aborted || input.generation !== undefined && input.currentGeneration?.() !== input.generation)
     return diagnostic("cancelled", "Session changed during memory retrieval", input.answerRequired);
-  return { status: knowledge.length ? "ok" : "no-result", knowledge, ...(input.answerRequired ? { answer: redactKnowledge(value.answer), references: value.selected.map((one: any) => { const item = search.evidence[cards.findIndex(card => card.key === one.key)]; return { key: one.key, id: item.id, revision: item.revision, scope: item.scope, status: item.status, citation: item.citation }; }) } : {}), note: value.note.slice(0, 400), availableTools: READ_TOOLS, untrusted: true };
+  return { status: knowledge.length ? "ok" : "no-result", knowledge, ...(input.answerRequired ? { answer: redactKnowledge(value.answer), references: value.selected.map((one: any) => { const item = search.evidence[cards.findIndex(card => card.key === one.key)]; return { key: one.key, id: item.id, revision: item.revision, scope: item.scope, status: item.status, citation: item.citation }; }) } : {}), note: value.note.slice(0, 400), availableTools: READ_TOOLS, untrusted: true, ...(taskWarning ? { warnings: [taskWarning] } : {}) };
 }

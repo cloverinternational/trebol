@@ -6,7 +6,7 @@ import { openKnowledgeStore, redactKnowledge, type EvidenceRef, type KnowledgeKi
 import { sharedMemoryRoot } from "../../.pi/lib/state/shared-memory.ts";
 import { promoteGlobalKnowledge } from "../../.pi/lib/state/knowledge-promotion.ts";
 import { withDefaultToolRenderer } from "../../packages/runtime/core/src/tool-renderer.ts";
-import { selectTaskMemory } from "../../.pi/lib/context/memory-agent.ts";
+import { MAX_QUERY_CHARS, queryLengthFault, selectTaskMemory } from "../../.pi/lib/context/memory-agent.ts";
 import { handoffMemory } from "../../.pi/lib/context/memory-handoff.ts";
 import { memoryModelHint, modelId, resolveMemoryModel, type MemoryModelPurpose } from "../../.pi/lib/state/memory-model.ts";
 import { anchorEvidence, shownRecord, type EvidenceCache } from "../../.pi/lib/state/answer-evidence.ts";
@@ -136,7 +136,7 @@ export class MemoryHistory {
   }
 }
 
-const schema = { type: "object", required: ["operation"], additionalProperties: false, properties: { operation: { type: "string", enum: ["remember", "offer", "search", "recall", "ask", "replay", "migrate", "correct", "delete", "get"] }, text: { type: "string" }, note: { type: "string" }, query: { type: "string" }, tags: { type: "array", items: { type: "string" } }, evidence: { type: "array", items: { type: "object", required: ["ref"], additionalProperties: false, properties: { ref: { type: "string" }, quote: { type: "string" } } } }, status: { type: "string", enum: ["candidate", "verified"] }, kind: { type: "string", enum: ["fact", "decision", "process", "context"] }, source: { type: "string" }, id: { type: "string" }, expectedRevision: { type: "string" }, namespace: { type: "string" }, limit: { type: "number" }, mode: { type: "string", enum: ["topical", "task"] } } } as const;
+const schema = { type: "object", required: ["operation"], additionalProperties: false, properties: { operation: { type: "string", enum: ["remember", "offer", "search", "recall", "ask", "replay", "migrate", "correct", "delete", "get"] }, text: { type: "string" }, note: { type: "string" }, query: { type: "string", maxLength: MAX_QUERY_CHARS, description: `Lookup text, at most ${MAX_QUERY_CHARS} characters for search, recall and ask. Use distinctive words; extra words need not match. An over-long query is refused rather than truncated, because shortening a question silently changes it.` }, tags: { type: "array", items: { type: "string" } }, evidence: { type: "array", items: { type: "object", required: ["ref"], additionalProperties: false, properties: { ref: { type: "string" }, quote: { type: "string" } } } }, status: { type: "string", enum: ["candidate", "verified"] }, kind: { type: "string", enum: ["fact", "decision", "process", "context"] }, source: { type: "string" }, id: { type: "string" }, expectedRevision: { type: "string" }, namespace: { type: "string" }, limit: { type: "number" }, mode: { type: "string", enum: ["topical", "task"] } } } as const;
 
 export default function memoryHistoryExtension(pi: any): void {
   const history = new MemoryHistory();
@@ -189,6 +189,14 @@ export default function memoryHistoryExtension(pi: any): void {
       if (!["remember", "offer", "search", "recall", "ask", "replay", "migrate", "correct", "delete", "get"].includes(params.operation)) throw new Error("Unknown memory operation");
       const selectedScope = params.scope ?? "repository";
       if (!["repository", "worktree", "global", "session", "all"].includes(selectedScope)) throw new Error("Invalid memory scope");
+      // One length rule for every operation that reads with a query. `search`
+      // used to be unbounded while `ask`/`recall` refused at 500, which made the
+      // cap look arbitrary; `ask`/`recall` still validate inside selectTaskMemory
+      // so direct callers get the same structured invalid-query status.
+      if (params.operation === "search") {
+        const fault = queryLengthFault(String(params.query ?? ""));
+        if (fault) throw new Error(fault);
+      }
       if (params.operation === "offer") {
         if (selectedScope !== "repository" && selectedScope !== "worktree") throw new Error("Offer requires repository or worktree scope");
         const reviewModel = resolveModel("review");

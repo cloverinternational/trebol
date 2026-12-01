@@ -30,6 +30,10 @@ export function memoryLookupText(operation: "ask" | "recall", value: any): strin
     lines.push(operation === "ask" ? `Answer: none (${status === "no-result" || status === "not-indexed" ? "no supporting memory" : "request did not complete"}).` : `Source cards: none (${status === "no-result" || status === "not-indexed" ? "no matching memory" : "request did not complete"}).`);
     if (value?.reason) lines.push(`Reason: ${clean(value.reason, 240)}`);
   }
+  // Bounded, explicit notices about what was shortened before retrieval ran. A
+  // silent truncation changes the question the agent thinks it asked.
+  if (Array.isArray(value?.warnings)) for (const warning of value.warnings.slice(0, 3))
+    if (typeof warning === "string" && warning.trim()) lines.push(`Note: ${clean(warning, 240)}`);
   return lines.join("\n");
 }
 

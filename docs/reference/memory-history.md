@@ -68,6 +68,21 @@ bounded and redacted and distinguishes:
 | nonzero exit | `… exited N without a selection receipt` |
 | clean exit, no submission | `… ended without submitting a selection` |
 
+## Query and task size limits
+
+A `query` is at most 500 characters for every reading operation — `search`,
+`recall` and `ask` — and the limit is advertised as `maxLength` in the tool
+schema, so a caller can see it before calling. An over-long query is **refused**
+with its actual length (`Query is 612 characters; the limit is 500. Shorten it,
+or split it into focused lookups.`) rather than truncated: shortening a question
+silently changes what was asked, the same reason `/upgradegoal` refuses an
+over-long goal instead of degrading it.
+
+`recall` and `ask` also paste the focused task into the child prompt as context.
+That text is environment, not the question, so it is truncated to 1600
+characters — but not silently: the result carries a `warnings` entry naming the
+truncation, and the rendered text shows it as `Note: …`.
+
 ## Scope routing
 
 Repository, worktree and global records live in the scoped knowledge store
