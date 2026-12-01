@@ -236,7 +236,7 @@ export class HojaClient {
 	}
 
 	async comment(issueId: string, body: string): Promise<void> {
-		const d = await this.gql<any>(`mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success } }`, { input: { issueId, body: body.slice(0, 20_000) } });
+		const d = await this.gql<any>(`mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success } }`, { input: { taskId: issueId, body: body.slice(0, 20_000) } });
 		if (!d.commentCreate?.success) throw new Error("Hoja commentCreate did not succeed");
 	}
 
