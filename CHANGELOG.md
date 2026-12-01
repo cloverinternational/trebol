@@ -4,6 +4,13 @@ Release metadata is kept in `package.json`, `update-manifest.json`, and this fil
 
 ## [Unreleased]
 
+### Fixed
+
+- Hoja clients work against production after the ADR-007 deploy, which deleted the Linear-compatible `issue*`
+  GraphQL names with no aliases. `hoja_list` and the Claw/publish client (`.pi/lib/claw/hoja.ts`) now use
+  `tasks`/`TaskFilter`, `task(id:)`, `taskCreate`/`TaskCreateInput` (payload `task`) and
+  `taskUpdate`/`TaskUpdateInput`; `buildIssueFilter` is renamed `buildTaskFilter`
+
 ## [0.10.0] - 2026-12-01
 
 ### Highlights

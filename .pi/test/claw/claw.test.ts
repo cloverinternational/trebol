@@ -575,7 +575,7 @@ describe("claw Hoja client", () => {
 		const marker = "<!-- claw-run:run-x1 -->";
 		const client = new HojaClient({ url: "https://hoja.test/graphql", token: "t", fetch: async (_url, init) => {
 			queries.push(JSON.parse(init.body).query);
-			return { status: 200, text: async () => JSON.stringify({ data: { issues: { nodes: [{ id: "i9", identifier: "TREBOL-9", description: `x ${marker}` }, { id: "i8", identifier: "TREBOL-8", description: "no marker" }] } } }) };
+			return { status: 200, text: async () => JSON.stringify({ data: { tasks: { nodes: [{ id: "i9", identifier: "TREBOL-9", description: `x ${marker}` }, { id: "i8", identifier: "TREBOL-8", description: "no marker" }] } } }) };
 		} });
 		expect(await client.findIssueByMarker(marker)).toEqual({ id: "i9", identifier: "TREBOL-9" });
 		expect(queries[0]).toContain('filter: { description: { contains: "<!-- claw-run:run-x1 -->" } }');

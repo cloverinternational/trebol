@@ -409,25 +409,28 @@ line for every recorded lifecycle error and one for each issue that reached
 
 ## Hoja schema evidence (read-only)
 
-Recorded by an earlier read-only introspection of the live schema
-(`HOJA_API_URL`/`HOJA_TOKEN` from the environment, then the deprecated
-`LINEAR_*` aliases; only type and field
-names were read, no values and no writes). It was **not** re-run for this
-change:
+Re-checked on 2026-12-01 against the live production schema after the
+ADR-007 deploy, which deleted the Linear-compatible `issue*` GraphQL names
+(`issues`, `issue`, `issueCreate`, `issueUpdate`, `IssueFilter`,
+`IssueCreateInput`, `IssueUpdateInput`, ...) with no aliases. The client uses
+only the `task*` names (read-only introspection; only type and field names
+were read):
 
 ```text
-IssueCreateInput: title, teamId, description, priority, stateId, assigneeId, projectId,
-                  cycleId, parentId, estimate, dueDate, labelIds
-IssueUpdateInput: same shape, all optional
-Issue.parent: Issue        IssueFilter: identifier/title/description/parent/...
-IssueFilter.identifier: StringComparator
-Query.issues(filter: IssueFilter, first: Int, after: String, orderBy: PaginationOrderBy)
-Query.issue(id: String!)
+TaskCreateInput: title, teamId, description, priority, stateId, assigneeId, projectId,
+                 cycleId, parentId, estimate, dueDate, labelIds, ...
+TaskUpdateInput: same shape, all optional (plus baseVersion, which the client does not send)
+TaskPayload: success, task
+Task.parent: Task          TaskFilter: identifier/title/description/parent/...
+TaskFilter.identifier: StringComparator
+Query.tasks(filter: TaskFilter, first: Int, after: String, orderBy: PaginationOrderBy)
+Query.task(id: String!)
+CommentCreateInput.issueId (still this spelling)
 ```
 
-`parentId` on `IssueCreateInput` and `Issue.parent` on `Issue` are therefore
+`parentId` on `TaskCreateInput` and `Task.parent` on `Task` are therefore
 supported, and the hierarchy is read back and compared before a child is
-recorded as linked. No `children` field exists on `Issue`, so nothing depends
+recorded as linked. No `children` field exists on `Task`, so nothing depends
 on one. A second read-only check reports team `TREBOL` states as
 `Backlog, Todo, In Progress, In Review, Done, Canceled`, so `Todo` (pending) and
 `In Progress` (in-progress) resolve.
@@ -473,7 +476,7 @@ on one. A second read-only check reports team `TREBOL` states as
   completion comment could in principle fall outside that window on a very busy
   issue. One comment per task keeps this far from the limit in practice.
 - **No optimistic concurrency (no CAS).** Writes are serialized per chat, but
-  there is no revision precondition on `issueUpdate`/`commentCreate`: two
+  there is no revision precondition on `taskUpdate`/`commentCreate`: two
   sessions writing the same issue can interleave. Body dedupe protects
   against a session's own retries, not against a concurrent writer.
 - Local/project metadata is evaluated per operation (see above); a task created

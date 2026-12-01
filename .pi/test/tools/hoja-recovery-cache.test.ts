@@ -38,19 +38,19 @@ function realCachedClient() {
 			state.withTrebol = true;
 			return reply(catalog(true));
 		}
-		if (query.includes("issueCreate")) {
+		if (query.includes("taskCreate")) {
 			calls.creates += 1;
 			createdDescription = String(variables?.input?.description ?? "");
-			return reply({ issueCreate: { success: true, issue: { id: "issue-1", identifier: "TREBOL-1" } } });
+			return reply({ taskCreate: { success: true, task: { id: "issue-1", identifier: "TREBOL-1" } } });
 		}
-		if (query.includes("issue(id:")) return reply({
-			issue: {
+		if (query.includes("task(id:")) return reply({
+			task: {
 				id: "issue-1", identifier: "TREBOL-1", title: "Root", description: createdDescription,
 				state: { name: "In Progress" }, team: { id: "team" }, project: { id: "p-trebol" }, assignee: { id: "me" },
 				parent: null, comments: { nodes: [] },
 			},
 		});
-		if (query.includes("issueUpdate")) return reply({ issueUpdate: { success: true } });
+		if (query.includes("taskUpdate")) return reply({ taskUpdate: { success: true } });
 		if (query.includes("commentCreate")) return reply({ commentCreate: { success: true } });
 		throw new Error(`unexpected query: ${query.slice(0, 60)}`);
 	};

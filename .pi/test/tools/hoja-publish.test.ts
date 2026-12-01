@@ -578,25 +578,25 @@ group("HojaClient write surface", () => {
 	};
 
 	it("sends parentId only when a caller supplies an existing issue id", async () => {
-		const withParent = respond({ issueCreate: { success: true, issue: { id: "i2", identifier: "TREBOL-2" } } });
+		const withParent = respond({ taskCreate: { success: true, task: { id: "i2", identifier: "TREBOL-2" } } });
 		await withParent.client.createIssue({ teamId: "t", projectId: "p", assigneeId: "a", states: { "in progress": "s1" }, teamKey: "TREBOL", project: "Trebol", assignee: "Luis" } as any,
 			"Child", "body", "In Progress", { parentId: "i1" });
 		expect(withParent.calls[0].variables.input).toMatchObject({ parentId: "i1", stateId: "s1" });
-		expect(withParent.calls[0].query).toContain("issueCreate");
+		expect(withParent.calls[0].query).toContain("taskCreate");
 
-		const noParent = respond({ issueCreate: { success: true, issue: { id: "i1", identifier: "TREBOL-1" } } });
+		const noParent = respond({ taskCreate: { success: true, task: { id: "i1", identifier: "TREBOL-1" } } });
 		await noParent.client.createIssue({ teamId: "t", projectId: "p", assigneeId: "a", states: { "in progress": "s1" }, teamKey: "TREBOL", project: "Trebol", assignee: "Luis" } as any,
 			"Root", "body");
 		expect(noParent.calls[0].variables.input).not.toHaveProperty("parentId");
 	});
 
 	it("looks a reused issue up by identifier with variables and reads the hierarchy back", async () => {
-		const lookup = respond({ issues: { nodes: [{ id: "i9", identifier: "TREBOL-9", team: { id: "t-9" } }] } });
+		const lookup = respond({ tasks: { nodes: [{ id: "i9", identifier: "TREBOL-9", team: { id: "t-9" } }] } });
 		expect(await lookup.client.findIssueByIdentifier("TREBOL-9")).toEqual({ id: "i9", identifier: "TREBOL-9", teamId: "t-9" });
 		expect(lookup.calls[0].variables).toEqual({ first: 2, filter: { identifier: { eq: "TREBOL-9" } } });
 		expect(lookup.calls[0].query).not.toContain("TREBOL-9");
 
-		const read = respond({ issue: { id: "i2", identifier: "TREBOL-2", title: "Child", description: "d", state: { name: "Todo" },
+		const read = respond({ task: { id: "i2", identifier: "TREBOL-2", title: "Child", description: "d", state: { name: "Todo" },
 			team: { id: "t" }, project: { id: "p" }, assignee: { id: "a" }, parent: { id: "i1", identifier: "TREBOL-1" }, comments: { nodes: [] } } });
 		expect(await read.client.readIssue("i2")).toMatchObject({ parentId: "i1", parentIdentifier: "TREBOL-1" });
 		expect(read.calls[0].query).toContain("parent { id identifier }");
