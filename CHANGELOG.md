@@ -4,12 +4,62 @@ Release metadata is kept in `package.json`, `update-manifest.json`, and this fil
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-01
+
+### Highlights
+
+- HistorySearch completes its scan. On a real 11.9 GB store the previous tool finished 0 of 119 evaluation searches; it now reads an incremental index (87 MB for that store) and answers in about 200 ms warm
+- A plain query is ranked per entry (any term may match, BM25), each hit names its entry, and `HistoryGet` opens it with `entry_id`
+- A search subagent runs by default on plain queries: an isolated child with three tools (search, read, submit) that can rephrase, and whose picks are validated and listed first
+- Session files stop filling with bookkeeping: hook state and TaskManage state no longer append full snapshots on every hook run and tool result
+- Fixed: after `/new`, `/reload` or a session switch, every per-turn hook, task enforcement included, stayed dormant for the rest of the process
+- Security: `memory_history` recall/ask no longer loads its worker from the workspace
+
+### Added
+
+- Ranked HistorySearch (`history-rank.ts`, `history-docs.ts`, `history-ranked-search.ts`). A query with no `regex`,
+  `fields`, `case_sensitive`, `exclude_runtime`, `sort`, `order` or segment/stats filter is scored per entry with BM25
+  over user and assistant text; a session ranks by its best entry and each result lists `matches` with an
+  `entry_id`. Every other form keeps the exact all-terms matcher. `PI_SWARM_HISTORY_RANKING=legacy` forces it.
+- `HistoryGet` `entry_id`: a 7-message window around a hit, with the entry fitted into `max_chars` first.
+- Search subagent (`history-agent.ts`, `history-search-worker.ts`), on by default for plain queries. It adds about
+  15 seconds and one model run per search and is not deterministic; `agent: false` or
+  `PI_SWARM_HISTORY_AGENT=off` returns the ranked result alone. `PI_SWARM_HISTORY_AGENT_MODEL` selects its model.
+- History index (`history-index.ts`): per-session prose and full projections under the machine-local state
+  directory, updated from appended bytes only.
+- Evaluation record in `tools/experiments/history-search/` (`PREREG.md`, `RESULTS.md`, harness, mutation check)
+  and end-to-end checks through real Pi: `tools/e2e/history-search-agent.mjs`, `history-search-ab.mjs`,
+  `hook-state-live.mjs`, `taskmanage-session-growth.mjs`.
+
+### Changed
+
+- `pi-swarm-hook-state` is a compact snapshot written on a toggle, a blocked or failed hook, and at checkpoints
+  (`agent_end`, compaction, shutdown, every 250 runs), not on every hook run. Measured in real Pi: 14 tool calls
+  wrote 1.6 KB where they wrote 546 KB. After a hard crash, counters and recent rows since the last checkpoint
+  are lost; toggles are not.
+- TaskManage snapshots no longer carry per-tool observations; those go to small `pi-swarm-task-audit` entries at
+  checkpoints, and `pi-swarm-task-hooks` holds cadence counters only. Measured in real Pi: 225 bytes of task
+  bookkeeping per tool result where there were 11,607. Old sessions restore, and an older build still rehydrates
+  the task list from a new session; up to 50 tool observations can be lost in a crash, never a task change.
+- `memory_history` shows "verified" only while every evidence reference still resolves at read time.
+- History redaction also covers private-key blocks, Slack, AWS, Google and JWT tokens and dashed licence keys, and
+  is applied before matching.
+
 ### Fixed
 
+- The hook warm-up turn counter was installed once per process, so sessions after `/new`, `/reload` or a switch
+  never left warm-up and their per-turn hooks never ran.
+- `pi-swarm-task-hooks` restore never matched the entries Pi actually stores.
+- HistorySearch previews and segment results leaked licence keys, SSH private keys and several token formats.
+- `HistoryGet` failed on a gap in an unrelated session.
+- A retried TaskManage create now finds its task: an update alias no longer displaces a create key.
+- `KnowledgeStore` skips and reports unreadable events instead of failing, and its lock is owner-released.
+- An early exit of `git check-ignore` could crash the Tern pane runner with an unhandled `EPIPE`.
 - Hoja clients work against production after the ADR-007 deploy, which deleted the Linear-compatible `issue*`
   GraphQL names with no aliases. `hoja_list` and the Claw/publish client (`.pi/lib/claw/hoja.ts`) now use
   `tasks`/`TaskFilter`, `task(id:)`, `taskCreate`/`TaskCreateInput` (payload `task`) and
   `taskUpdate`/`TaskUpdateInput`; `buildIssueFilter` is renamed `buildTaskFilter`
+
 
 ## [0.10.0] - 2026-12-01
 

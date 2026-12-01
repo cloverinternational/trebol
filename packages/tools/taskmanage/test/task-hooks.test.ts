@@ -90,7 +90,8 @@ describe("TaskManage hooks coordinator", () => {
     expect(h.auditSnapshot()[0].outcome).toBe("success");
     h.on(event("tool_result", { toolName: "bash", input: {}, error: "nope" }));
     expect((h.on(event("tool_result", { toolName: "bash", input: {}, result: {} }))?.message)).toContain("resolved");
-    expect((p.entries.at(-1) as any).data.hadError).toBe(false);
+    // A tool result no longer appends a hook entry; counters wait for a checkpoint.
+    expect(p.entries).toHaveLength(0);
     const restored = new TaskHooksCoordinator(m, p);
     restored.on(event("session_start"), { sessionManager: { getEntries: () => p.entries } });
     expect(restored.on(event("tool_result", { toolName: "bash", input: {}, result: {} }))).toBeUndefined();
@@ -102,7 +103,8 @@ describe("TaskManage hooks coordinator", () => {
     h.on(event("turn_start")); expect(h.on(event("turn_end"))).toBeUndefined();
     const restored = new TaskHooksCoordinator(m, p, { nudgeInterval: 2, nudgeToolThreshold: 1 });
     restored.on(event("session_start"), { sessionManager: { getEntries: () => entries } });
-    expect(restored.auditSnapshot()).toEqual(h.auditSnapshot());
+    // The audit ring is in-process inspection data; only cadence and budget are restored.
+    expect(restored.auditSnapshot()).toEqual([]);
     restored.on(event("turn_start"));
     expect(restored.on(event("turn_end"))).toBeUndefined();
   });
@@ -116,8 +118,12 @@ describe("TaskManage hooks coordinator", () => {
       getEntries: () => sibling,
       getBranch: () => branch,
     } });
+    // Restored state is already in the journal: a shutdown with no progress writes nothing.
     h.on(event("session_shutdown"));
-    expect((p.entries.at(-1) as any).data).toMatchObject({ turns: 3, nudgeBudget: 1 });
+    expect(p.entries).toHaveLength(0);
+    h.on(event("turn_start"));
+    h.on(event("session_shutdown"));
+    expect((p.entries.at(-1) as any).data).toMatchObject({ turns: 4, nudgeBudget: 1 });
   });
 
   it("deduplicates Pi terminal events and rejects failed or partial batches", () => {

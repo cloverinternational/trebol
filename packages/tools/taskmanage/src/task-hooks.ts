@@ -85,19 +85,49 @@ function exempt(name: string, args: any): boolean {
   return TASK_TOOLS.has(n) || PLAN_TOOLS.has(n) || READ_TOOLS.has(n) || INTERACTION_TOOLS.has(n) ||
     SKILL_TOOLS.has(n) || RESEARCH_TOOLS.has(n) || (n === "bash" && readOnlyBash(text(args?.command)));
 }
+/**
+ * Persistence. One `pi-swarm-task-hooks` entry used to be appended on every
+ * `turn_start` and every tool result with the whole coordinator state: 200
+ * audit records and 500 completed call ids, ~18 KB each on real sessions. Its
+ * reader also compared `entry.type` with the custom type, and Pi stores
+ * extension entries as `{type: "custom", customType}`, so in a real session
+ * none of those entries was ever read back.
+ *
+ * The entry is now the cadence counters only, written when a nudge decision is
+ * made (budget and cadence must survive a restart) and otherwise as a
+ * checkpoint: `agent_end`, compaction, shutdown, or after
+ * HOOK_CHECKPOINT_EVENTS unsaved events. It keeps the legacy key names, and
+ * the reader accepts both entry shapes and both layouts.
+ *
+ * Deliberately not restored, from either layout:
+ * - `completedCalls`: pairs the two terminal events of one live call. Nothing
+ *   is in flight across a restart, and providers that restart call ids per
+ *   message would have earlier calls shadow new ones.
+ * - `audit`: an in-process inspection ring; the durable copy is the task audit.
+ * - `hadError`: an error "resolved" by the first success after a resume is not
+ *   a resolution the model just made.
+ * - `maintenanceMessageCount`: a resumed session should be reminded of its
+ *   open task on the first prompt, which is what real sessions always did.
+ */
+export const HOOK_CHECKPOINT_EVENTS = 250;
+const HOOKS_ENTRY = "pi-swarm-task-hooks";
+const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+function freshState(): HookState {
+  return { turns: 0, toolCalls: 0, lastNudgeTurn: 0, maintenanceAt: 0, maintenanceAtByTask: {}, maintenanceMessageCount: 0, hadError: false, skillCalls: 0, lastSkillReview: 0, audit: [], completedCalls: [], nudgeBudget: 1 };
+}
 function stateFrom(entries: readonly unknown[]): HookState {
-  const found = [...entries].reverse().find((e: any) => e?.type === "pi-swarm-task-hooks");
+  const found = [...entries].reverse().find((e: any) => e?.type === HOOKS_ENTRY || (e?.type === "custom" && e?.customType === HOOKS_ENTRY));
   const d = (found as any)?.data;
-  return d ? { turns: d.turns ?? 0, toolCalls: d.toolCalls ?? 0, lastNudgeTurn: d.lastNudgeTurn ?? 0,
-    maintenanceAt: d.maintenanceAt ?? 0, maintenanceAtByTask: d.maintenanceAtByTask && typeof d.maintenanceAtByTask === "object" ? { ...d.maintenanceAtByTask } : {},
-    maintenanceMessageCount: d.maintenanceMessageCount ?? 0,
-    maintenanceMessageTaskId: typeof d.maintenanceMessageTaskId === "string" ? d.maintenanceMessageTaskId : undefined,
-    hadError: !!d.hadError, skillCalls: d.skillCalls ?? 0,
-    lastSkillReview: d.lastSkillReview ?? 0, audit: Array.isArray(d.audit) ? d.audit.slice(-200) : [],
+  const state = freshState();
+  if (!d || typeof d !== "object") return state;
+  const byTask: Record<string, number> = {};
+  if (d.maintenanceAtByTask && typeof d.maintenanceAtByTask === "object" && !Array.isArray(d.maintenanceAtByTask))
+    for (const [id, at] of Object.entries(d.maintenanceAtByTask)) if (typeof at === "number" && Number.isFinite(at)) byTask[id] = at;
+  return { ...state, turns: count(d.turns), toolCalls: count(d.toolCalls), lastNudgeTurn: count(d.lastNudgeTurn),
+    maintenanceAt: count(d.maintenanceAt), maintenanceAtByTask: byTask,
+    skillCalls: count(d.skillCalls), lastSkillReview: count(d.lastSkillReview),
     focusTaskId: typeof d.focusTaskId === "string" ? d.focusTaskId : undefined,
-    completedCalls: Array.isArray(d.completedCalls) ? d.completedCalls.slice(-500) : [],
-    nudgeBudget: typeof d.nudgeBudget === "number" ? Math.max(0, d.nudgeBudget) : 1 } :
-    { turns: 0, toolCalls: 0, lastNudgeTurn: 0, maintenanceAt: 0, maintenanceAtByTask: {}, maintenanceMessageCount: 0, hadError: false, skillCalls: 0, lastSkillReview: 0, audit: [], completedCalls: [], nudgeBudget: 1 };
+    nudgeBudget: typeof d.nudgeBudget === "number" && Number.isFinite(d.nudgeBudget) ? Math.max(0, d.nudgeBudget) : 1 };
 }
 function summary(name: string, args: any): string {
   if (!args || typeof args !== "object") return name;
@@ -142,7 +172,28 @@ export class TaskHooksCoordinator {
     this.shared = sharedByPi.get(owner) ?? { lastNudgeTurn: 0, budget: this.state.nudgeBudget };
     sharedByPi.set(owner, this.shared);
   }
-  private persist() { this.pi.appendEntry("pi-swarm-task-hooks", this.state); }
+  private saved = "";
+  private unsaved = 0;
+  /** The durable part of the state: cadence counters, bounded by the number of open tasks. */
+  private durable() {
+    const s = this.state;
+    const open = new Set(this.manager.snapshot().tasks.filter(t => t.status === "pending" || t.status === "in_progress").map(t => t.id));
+    const maintenanceAtByTask = Object.fromEntries(Object.entries(s.maintenanceAtByTask).filter(([id]) => open.has(id)));
+    return { v: 2, turns: s.turns, toolCalls: s.toolCalls, lastNudgeTurn: s.lastNudgeTurn, maintenanceAt: s.maintenanceAt, maintenanceAtByTask,
+      skillCalls: s.skillCalls, lastSkillReview: s.lastSkillReview, ...(s.focusTaskId ? { focusTaskId: s.focusTaskId } : {}), nudgeBudget: s.nudgeBudget };
+  }
+  /** Appends the compact snapshot unless it equals the last one this session holds. */
+  private persist() {
+    this.unsaved = 0;
+    const data = this.durable(), serialized = JSON.stringify(data);
+    if (serialized === this.saved) return;
+    this.pi.appendEntry(HOOKS_ENTRY, data);
+    this.saved = serialized;
+  }
+  /** Counter-only progress: saved at the next checkpoint, or after a bounded number of events. */
+  private touch() { if (++this.unsaved >= HOOK_CHECKPOINT_EVENTS) this.persist(); }
+  /** Best-effort checkpoint: a `pi` captured before session replacement throws on use. */
+  private checkpoint() { try { this.persist(); } catch { /* bookkeeping must never break a lifecycle path */ } }
   auditSnapshot(): readonly AuditRecord[] { return this.state.audit.map(x => ({ ...x })); }
   private message(message: string, hookName = "task-maintenance-reminder-hook") { return { message: `[TASK HOOK] ${message}`, hookName }; }
   private tasks(): Task[] { return this.manager.snapshot().tasks.filter(t => t.status !== "deleted"); }
@@ -181,6 +232,9 @@ export class TaskHooksCoordinator {
   private dispatch(event: HookEvent, ctx: HookContext = {}): any {
     if (event.type === "session_start") {
       this.state = stateFrom(ctx.sessionManager?.getBranch?.() ?? ctx.sessionManager?.getEntries?.() ?? []);
+      // What was just restored is already in the journal; unsaved events belong to the session being left.
+      this.saved = JSON.stringify(this.durable());
+      this.unsaved = 0;
       if (ctx.sessionManager && typeof ctx.sessionManager === "object") {
         this.sessionOwner = ctx.sessionManager;
         const existing = sharedBySession.get(this.sessionOwner);
@@ -195,7 +249,7 @@ export class TaskHooksCoordinator {
       this.prompt = ""; // never carry prompt/context across sessions
       return;
     }
-    if (event.type === "shutdown" || event.type === "session_shutdown") { this.persist(); return; }
+    if (event.type === "shutdown" || event.type === "session_shutdown" || event.type === "agent_end" || event.type === "session_before_compact") { this.checkpoint(); return; }
     if (event.type === "input" || event.type === "before_agent_start") {
       this.prompt = text(event.text ?? event.prompt);
       if (event.type === "input") {
@@ -208,7 +262,6 @@ export class TaskHooksCoordinator {
         }
         if (taskId && this.state.maintenanceMessageCount % 5 === 0) {
           this.state.maintenanceMessageCount++;
-          this.persist();
           this.pendingMessages.push({
             message: focus
               ? `Task maintenance: you have an active task \"${focus.subject}\". Mark it completed when done and add tasks if scope expands.`
@@ -228,7 +281,7 @@ export class TaskHooksCoordinator {
       }
       return;
     }
-    if (event.type === "turn_start") { this.state.turns++; this.persist(); return; }
+    if (event.type === "turn_start") { this.state.turns++; this.touch(); return; }
     if (event.type === "tool_call") {
       const decision: any = this.gate(event, ctx);
       // tool_call return values can only block. Preserve advisory guidance for
@@ -322,7 +375,7 @@ export class TaskHooksCoordinator {
         at,
       });
     }
-    this.persist();
+    this.touch();
     if (resolvedError) return this.message("An error was resolved; preserve any reusable learning in an existing skill.", "task-guidance-hook");
     if (n === "taskmanage" && this.resultSucceeded(e)) return this.guidance(this.taskOps(e), e);
     // Legacy task tools may still be supplied by a host/provider. Keep their
@@ -374,7 +427,7 @@ export class TaskHooksCoordinator {
       if (this.state.focusTaskId) this.state.maintenanceAtByTask[this.state.focusTaskId] = this.state.maintenanceAt;
       this.state.focusTaskId = focusId;
       this.state.maintenanceAt = focusId ? (this.state.maintenanceAtByTask[focusId] ?? this.state.toolCalls) : this.state.toolCalls;
-      this.persist();
+      this.touch(); // no decision reached the model; the next checkpoint carries it
     }
     if (this.tasks().length === 0 && this.state.toolCalls >= this.config.nudgeToolThreshold &&
       this.state.turns > 1 && this.state.turns - this.state.lastNudgeTurn >= this.config.nudgeInterval &&
@@ -402,7 +455,7 @@ export class TaskHooksCoordinator {
 
 export function registerTaskHooks(pi: HookPi, manager: TaskManager, config?: HookConfig): TaskHooksCoordinator {
   const coordinator = new TaskHooksCoordinator(manager, pi, config);
-  for (const event of ["session_start", "shutdown", "session_shutdown", "input", "before_agent_start", "turn_start", "tool_call", "tool_execution_update", "tool_result", "tool_execution_end", "turn_end"])
+  for (const event of ["session_start", "shutdown", "session_shutdown", "agent_end", "session_before_compact", "input", "before_agent_start", "turn_start", "tool_call", "tool_execution_update", "tool_result", "tool_execution_end", "turn_end"])
     // Pi passes the event name to `on`, but its payload's `type` field is not
     // part of the runtime contract for every lifecycle event. Normalize it at
     // the adapter boundary so the coordinator also works with Pi's live

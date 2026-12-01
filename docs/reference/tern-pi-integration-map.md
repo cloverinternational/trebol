@@ -47,7 +47,7 @@ Uncertainty: the omp contract below is inferred from string tokens in the minifi
 
 - **pi**: session file is owned by `SessionManager` (`vendor/pi-mono/packages/coding-agent/src/core/agent-session.ts:843`). Messages persist on `message_end` (`agent-session.ts:505-524`, `:587-589`). Export to JSONL: `exportToJsonl` (`agent-session.ts:3035`).
 - **trebol task state**: append-only Pi session entries (`type pi-swarm-task-state`) with `schemaVersion`, `revision`, `savedAt`; replay picks highest revision; future schema versions ignored (`docs/reference/persistence.md:1-12`).
-- **trebol audit**: opt-in via `include_audit` on `get` (`docs/reference/persistence.md:12-14`).
+- **trebol audit**: opt-in via `include_audit` on `get`; tool observations are `pi-swarm-task-audit` delta entries, not part of the snapshot (`docs/reference/persistence.md`).
 - **tern**: TSP `operations.md` covers persistence and flow control (`docs/reference/tern-site/protocol/operations.md`). Not compared in depth.
 - **omp**: `.omp/agent`, `.omp/cache`, `.omp/config`, `.omp/plans` paths appear in the bundle (grep-level). Location of session storage unverified.
 

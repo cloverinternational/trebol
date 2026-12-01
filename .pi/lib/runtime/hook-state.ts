@@ -7,7 +7,7 @@ export interface HookRecord { id: string; group: HookGroup; event: string; at: s
 interface State { enabled: Record<string, boolean>; visible: boolean; recent: HookRecord[]; counts: { registered: number; executed: number; blocked: number; failed: number; skipped: number }; }
 
 const KEY = Symbol.for("pi-swarm-hook-state");
-type Shared = { state: State; pi?: any; present?: (data: any) => void };
+type Shared = { state: State; pi?: any; present?: (data: any) => void; unsaved?: number };
 const root = globalThis as typeof globalThis & { [KEY]?: Shared };
 const shared: Shared = root[KEY] ?? (root[KEY] = { state: { enabled: {}, visible: false, recent: [], counts: { registered: 0, executed: 0, blocked: 0, failed: 0, skipped: 0 } } });
 type RegisteredHandler = { session?: string; event: string; handler: (payload: any, ctx: any) => Promise<any> };
@@ -113,7 +113,6 @@ export function recordHook(group: HookGroup, event: string, payload?: any, outco
 // so /reload keeps them, and are keyed by session id so a new session restarts.
 export const HOOK_WARMUP_TURNS = 5;
 const TURN_COUNTS = Symbol.for("pi-swarm-hook-turn-counts");
-const TURN_LISTENER = Symbol.for("pi-swarm-hook-turn-listener");
 const turnCounts: Map<string, number> = ((globalThis as any)[TURN_COUNTS] ??= new Map<string, number>());
 // Without a session id there is no safe key: contexts sharing a fallback key would merge counts across sessions. Such calls stay dormant.
 const turnSessionKey = (ctx: any): string | undefined => { const id = ctx?.sessionManager?.getSessionId?.(); return typeof id === "string" && id ? id : undefined; };
@@ -124,13 +123,25 @@ export function noteHookTurn(sessionId: string): number {
   turnCounts.set(sessionId, next);
   return next;
 }
-// Installed once per process: every registerHook caller passes its own pi
-// object, and a per-object listener would count each turn several times.
+// Every extension has its own `pi` object, and Pi replaces all of them on /new, /reload and a session
+// switch while globalThis survives. So the listener is installed once per `pi` (a process-wide flag
+// left every later session without a counter, which kept all per-turn hooks dormant for the rest of
+// the process), and a turn is counted once however many listeners see it.
+const TURN_OWNERS = Symbol.for("pi-swarm-hook-turn-listener-owners");
+const TURN_SEEN = Symbol.for("pi-swarm-hook-turn-last-seen");
+const turnOwners: WeakSet<object> = ((globalThis as any)[TURN_OWNERS] ??= new WeakSet<object>());
+const turnSeen: Map<string, string> = ((globalThis as any)[TURN_SEEN] ??= new Map<string, string>());
 function installTurnCounter(pi: any) {
-  if ((globalThis as any)[TURN_LISTENER]) return;
-  (globalThis as any)[TURN_LISTENER] = true;
-  pi.on("turn_start", (_event: any, ctx: any) => { const key = turnSessionKey(ctx); if (key !== undefined) noteHookTurn(key); });
-  pi.on("session_shutdown", (_event: any, ctx: any) => { const key = turnSessionKey(ctx); if (key !== undefined) turnCounts.delete(key); });
+  if (!pi || typeof pi !== "object" || turnOwners.has(pi)) return;
+  turnOwners.add(pi);
+  pi.on("turn_start", (event: any, ctx: any) => {
+    const key = turnSessionKey(ctx); if (key === undefined) return;
+    // The same turn reaches one listener per extension: identify it by Pi's turn index and timestamp.
+    const mark = event && typeof event === "object" && (event.turnIndex !== undefined || event.timestamp !== undefined) ? `${event.turnIndex}:${event.timestamp}` : undefined;
+    if (mark !== undefined) { if (turnSeen.get(key) === mark) return; turnSeen.set(key, mark); }
+    noteHookTurn(key);
+  });
+  pi.on("session_shutdown", (_event: any, ctx: any) => { const key = turnSessionKey(ctx); if (key !== undefined) { turnCounts.delete(key); turnSeen.delete(key); } });
 }
 export function hookTurnGateOpen(ctx: any): boolean { const key = turnSessionKey(ctx); return key !== undefined && (turnCounts.get(key) ?? 0) > HOOK_WARMUP_TURNS; }
 
@@ -153,7 +164,7 @@ export function registerHook(pi: any, group: HookGroup, event: string, handler: 
   shared.state.counts.registered++;
   const callback = async (payload: any, ctx: any) => {
     if (options.warmup !== false && !isSessionBoundaryEvent(event) && !hookTurnGateOpen(ctx)) return;
-    if (!isHookEnabled(group)) { recordHook(group, event, payload, "skipped", "hook group disabled"); persistHookState(pi); return; }
+    if (!isHookEnabled(group)) { recordHook(group, event, payload, "skipped", "hook group disabled"); noteHookRun(pi, "skipped"); return; }
     try {
       const result = await handler(payload, ctx);
       const hookPayload = result?.hookName ? { ...payload, hookName: result.hookName } : payload;
@@ -165,7 +176,7 @@ export function registerHook(pi: any, group: HookGroup, event: string, handler: 
         result?.block === true ? result.reason ?? "blocked by hook" : undefined,
         result?.hookOutput,
       );
-      persistHookState(pi);
+      noteHookRun(pi, result?.block === true ? "blocked" : "executed");
       // Hook messages are not transcript messages. Pi treats a returned
       // `message` as model-visible context, which produced prose such as
       // "hook completed successfully" after every successful hook. Only
@@ -198,7 +209,7 @@ export function registerHook(pi: any, group: HookGroup, event: string, handler: 
       }
       return undefined;
     } catch (error) {
-      recordHook(group, event, payload, "failed", error instanceof Error ? error.message : String(error)); persistHookState(pi); throw error;
+      recordHook(group, event, payload, "failed", error instanceof Error ? error.message : String(error)); noteHookRun(pi, "failed"); throw error;
     }
   };
   // Each native registration remains distinct, even within the same group.
@@ -233,12 +244,49 @@ export function renderHookLines() {
   const recent = s.recent.slice(-8).map(r => `  ${r.outcome.toUpperCase()} ${r.event} → ${r.group}${r.tool ? ` · ${r.tool}` : ""}`);
   return ["Swarm hooks (Ctrl+H toggles visibility)", ...rows, `Registered ${s.counts.registered} · Executed ${s.counts.executed} · Blocked ${s.counts.blocked} · Failed ${s.counts.failed} · Skipped ${s.counts.skipped}`, "", "Recent:", ...recent];
 }
-export function persistHookState(pi: any) { pi.appendEntry?.("pi-swarm-hook-state", { enabled: shared.state.enabled, visible: shared.state.visible, recent: shared.state.recent, counts: shared.state.counts }); }
+// Persistence. One `pi-swarm-hook-state` entry used to be appended on every
+// hook run with the whole 200-record history (~38 KB each, ~7 per tool call:
+// 84.7% of all session bytes measured over 196 real sessions). Restore only
+// ever reads the LAST entry, so the entry is now a compact snapshot written
+// when it matters: immediately on a toggle (callers of persistHookState) and
+// on a blocked/failed run, otherwise as a checkpoint at agent_end, compaction,
+// session_shutdown (extensions/hooks) or after HOOK_CHECKPOINT_RUNS unsaved runs.
+// Every entry keeps the legacy keys {enabled, visible, recent, counts}, so a
+// build that predates this change restores toggles and counters from it, and
+// this build restores from a legacy full snapshot through the same reader.
+export const HOOK_PERSIST_TAIL = 8;       // what /hooks renders
+export const HOOK_PERSIST_NOTABLE = 8;    // older blocked/failed rows kept besides the tail
+export const HOOK_PERSIST_TEXT = 240;     // per-field cap for reason/output in a persisted row
+export const HOOK_CHECKPOINT_RUNS = 250;  // crash bound: at most this many runs of counters are lost
+const clip = (value: string) => value.length > HOOK_PERSIST_TEXT ? `${value.slice(0, HOOK_PERSIST_TEXT - 1)}…` : value;
+function persistedRecent(): HookRecord[] {
+  const all = shared.state.recent, cut = Math.max(0, all.length - HOOK_PERSIST_TAIL);
+  const notable = all.slice(0, cut).filter(r => r.outcome === "blocked" || r.outcome === "failed").slice(-HOOK_PERSIST_NOTABLE);
+  return [...notable, ...all.slice(cut)].map(r => ({ ...r, ...(typeof r.reason === "string" ? { reason: clip(r.reason) } : {}), ...(typeof r.output === "string" ? { output: clip(r.output) } : {}) }));
+}
+/** Appends the compact snapshot now. Toggle paths call this directly. */
+export function persistHookState(pi: any) {
+  pi.appendEntry?.("pi-swarm-hook-state", { enabled: shared.state.enabled, visible: shared.state.visible, recent: persistedRecent(), counts: shared.state.counts });
+  shared.unsaved = 0;
+}
+/** Appends a checkpoint only when hook runs happened since the last entry.
+ * Best-effort: telemetry must never break a hook or a shutdown path, and a
+ * `pi` captured before session replacement throws on use. */
+export function flushHookState(pi: any): boolean {
+  if (!shared.unsaved) return false;
+  try { persistHookState(pi); return true; } catch { return false; }
+}
+function noteHookRun(pi: any, outcome: HookOutcome) {
+  shared.unsaved = (shared.unsaved ?? 0) + 1;
+  if (outcome === "blocked" || outcome === "failed" || shared.unsaved >= HOOK_CHECKPOINT_RUNS) flushHookState(pi);
+}
 export function hookTelemetry() { return { counts: { ...shared.state.counts }, recent: shared.state.recent.slice(-200) }; }
 export function restoreHookState(entries: readonly any[]) {
   // Extensions register before session_start; do not erase this session's
   // registration count while restoring persisted telemetry.
   const registered = shared.state.counts?.registered ?? 0;
+  // Unsaved runs belong to the session being left; never checkpoint them into this one.
+  shared.unsaved = 0;
   shared.state.enabled = {};
   shared.state.visible = false;
   shared.state.recent = [];

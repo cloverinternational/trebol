@@ -11,14 +11,17 @@ const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); delete process.env.PI_SWARM_MEMORY_DIR; });
 function harness(verdict: any = { supported: true, quote: "The service uses SQLite." }) {
   const root = mkdtempSync(join(tmpdir(), "memory-review-")); roots.push(root); process.env.PI_SWARM_MEMORY_DIR = join(root, "store");
-  const session = join(root, "session.jsonl"), entries: any[] = [{ id: "s1", type: "message", message: { role: "user", content: "The service uses SQLite." } }];
+  mkdirSync(join(root, ".pi", "agent-sessions"), { recursive: true });
+  const session = join(root, ".pi", "agent-sessions", "session.jsonl"), entries: any[] = [{ id: "s1", type: "message", message: { role: "user", content: "The service uses SQLite." } }];
   const handlers = new Map<string, any>(), commands = new Map<string, any>();
   const consult = vi.fn(async () => ({ status: "completed", value: verdict }));
   const pi = { on: (name: string, fn: any) => handlers.set(name, fn), registerCommand: (name: string, spec: any) => commands.set(name, spec), appendEntry: vi.fn() };
   extension(pi, { consult: consult as any });
   const ctx = { cwd: root, model: "clover-plexus/luna", sessionManager: { getBranch: () => entries, getSessionFile: () => session } };
   const store = openKnowledgeStore({ cwd: root, scope: "repository" });
-  const candidate = store.put({ text: "Service uses SQLite.", status: "candidate", evidence: [{ ref: `session#s1` }] });
+  // A verified record is only shown as such while the cited session entry still holds its quote.
+  writeFileSync(session, JSON.stringify({ type: "message", id: "s1", message: entries[0].message }) + "\n");
+  const candidate = store.put({ text: "Service uses SQLite.", status: "candidate", evidence: [{ ref: `${session}#s1` }] });
   return { root, entries, handlers, commands, consult, pi, ctx, store, candidate };
 }
 it("verifies one supported candidate and writes only its exact revision", async () => {

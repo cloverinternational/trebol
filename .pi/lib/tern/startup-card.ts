@@ -113,6 +113,9 @@ export function ignoredTopLevel(root: string): Promise<ReadonlySet<string>> {
 			// Exit 1 means none is ignored; anything else is treated the same, so the card keeps watching.
 			resolve(new Set(String(stdout ?? "").split("\0").filter(Boolean).map((name) => name.replace(/\/$/, ""))));
 		});
+		// git can exit before it reads stdin (not a repository, killed by the timeout): without a listener the
+		// resulting EPIPE is an unhandled 'error' event and takes the whole runner down.
+		child.stdin?.on("error", () => {});
 		child.stdin?.end(names.map((name) => `${name}/`).join("\0") + "\0");
 	});
 }

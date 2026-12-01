@@ -169,6 +169,8 @@ describe("Pi agent loop keeps running after hook blocks", () => {
 const TOOL_RESULT_TERMINATE: Record<string, string> = {
   "extensions/swarm-plan-mode/extension.ts":
     "exit_plan_mode approved-with-clear returns terminate so the host resumes from the cleared session",
+  ".pi/lib/tools/history-search-worker.ts":
+    "history_submit in the isolated history-search child returns terminate so an accepted submission ends that child's run",
 };
 
 describe("source tripwire", () => {

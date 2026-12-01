@@ -8,10 +8,13 @@
 import { existsSync } from "node:fs";
 import { dirname, isAbsolute, parse, resolve } from "node:path";
 
-import { discoverHistoryFiles, readHistoryRecords, type HistoryBudget } from "./history-reader.ts";
+import { readHistoryRecords, type HistoryBudget } from "./history-reader.ts";
+import { ensureHistoryIndex, MAX_INDEXED_RECORD_BYTES } from "./history-index.ts";
+import { messageIndexOfEntry, rankedHistorySearch } from "./history-ranked-search.ts";
+import { redactHistoryDocText } from "./history-docs.ts";
 import { compileHistoryRegex, redactHistoryText, boundedHistorySnippet, truncateUtf8 } from "./history-matching.ts";
 
-export interface HistoryRuntime { root: string; cwd: string; signal?: AbortSignal }
+export interface HistoryRuntime { root: string; cwd: string; signal?: AbortSignal; /** Host and session model for the default search subagent; without them a plain query is ranked only. */ pi?: any; model?: any; /** Id of the calling session, when known. */ currentSession?: string }
 type AnyMap = Record<string, any>;
 type Segment = { kind: "message" | "tool_call" | "tool_result"; text: string; messageId?: string; role?: string; toolName?: string; failed?: boolean; ordinal: number };
 type Session = { id: string; cwd: string; title: string; titlePersisted: boolean; preview: string; updatedAt: string; entries: AnyMap[]; messages: AnyMap[]; body: string; segments: Segment[] };
@@ -38,7 +41,7 @@ function substantive(value: string): boolean {
   const lower = cleanHistoryText(value).toLowerCase().trim();
   return lower !== "" && lower !== "continue" && !(lower.includes("continue") && lower.split(/\s+/).length <= 6) && !runtimePrefixes.some((p) => lower.startsWith(p));
 }
-function redact(value: string): string { return redactHistoryText(value); }
+function redact(value: string): string { return redactHistoryDocText(value); }
 function deriveTitle(value: string): string {
   const clean = cleanHistoryText(value);
   if (!clean) return "(untitled conversation)";
@@ -116,10 +119,10 @@ function convertMessage(entry: AnyMap): AnyMap | undefined {
 
 /** Ordinary search scans records without materializing message/session arrays. */
 async function streamOrdinarySearch(runtime: HistoryRuntime, workspace: string, visit: (session: { id: string; cwd: string; title: string; titlePersisted: boolean; preview: string; updatedAt: string; messageCount: number; bodyTexts: string[]; bodyFound: boolean[]; regexFound: boolean }) => void, bodyQuery: { enabled: boolean; terms: string[]; regex?: RegExp; caseSensitive: boolean; excludeRuntime: boolean }): Promise<HistoryBudget> {
-  const budget: HistoryBudget = { projection: "prose", maxTotalBytes: 256 * 1024 * 1024, maxFiles: 10000, maxDirectoryEntries: 20000, maxDepth: 32, deadline: Date.now() + 30000, signal: runtime.signal };
+  const budget: HistoryBudget = { projection: "prose", maxTotalBytes: 256 * 1024 * 1024, maxFiles: 10000, maxDirectoryEntries: 20000, maxDepth: 32, deadline: Date.now() + 30000, signal: runtime.signal, maxRecordBytes: MAX_INDEXED_RECORD_BYTES };
   if (!existsSync(runtime.root)) return budget;
-  for await (const file of discoverHistoryFiles(runtime.root, budget)) {
-    if (!file.endsWith(".jsonl")) continue;
+  // Read the compact projection, not the raw store: see history-index.ts.
+  for (const { prose: file } of await ensureHistoryIndex(runtime.root, budget)) {
     let header: AnyMap | undefined, skipped = false, updated = "", messageCount = 0, firstUser = "";
     const bodyTexts: string[] = [], found = bodyQuery.terms.map(() => false); let regexFound = false;
     for await (const { value: entry } of readHistoryRecords(file, budget)) {
@@ -223,6 +226,17 @@ export async function historySearch(params: AnyMap, runtime: HistoryRuntime): Pr
   const budget: HistoryBudget = { maxTotalBytes: 256 * 1024 * 1024, maxFiles: 10000, maxDirectoryEntries: 20000, maxDepth: 32, deadline: Date.now() + 30000, signal: runtime.signal };
   const segmentRequested = ["tool_name", "tool_outcome", "segment_kind"].some((k) => params[k] !== undefined) || params.stats === true;
   if (segmentRequested) return boundSearchResponse(await streamingSegments(params, runtime, workspace, scope));
+  // A plain query is ranked per entry (history-ranked-search.ts); every explicit matcher option keeps the exact path.
+  const plain = query !== "" && !rx && !caseSensitive && params.fields === undefined && params.search_body !== false && !params.exclude_runtime && params.sort === undefined && params.order === undefined;
+  if (params.agent === true && !plain) throw new Error("HistorySearch: agent requires a plain query without regex, fields, case_sensitive, sort or order");
+  if (plain && process.env.PI_SWARM_HISTORY_RANKING !== "legacy") {
+    // The search subagent runs by default; `agent: false`, PI_SWARM_HISTORY_AGENT=off, or a host without a model turn it off.
+    const agentModel = process.env.PI_SWARM_HISTORY_AGENT_MODEL || runtime.model;
+    const wantsAgent = bool(params, "agent", true) && process.env.PI_SWARM_HISTORY_AGENT !== "off" && typeof runtime.pi?.exec === "function" && Boolean(agentModel);
+    return boundSearchResponse(await rankedHistorySearch({ root: runtime.root, workspace, scope, query, limit, maxMatches: params.snippet ? maxSnippets : Math.min(2, maxSnippets), snippetContext: params.snippet_context === undefined ? 120 : snippetContext, minMessages, signal: runtime.signal, currentSession: runtime.currentSession,
+      ...(wantsAgent ? { agent: { pi: runtime.pi, cwd, model: agentModel } } : {}),
+      helpers: { clean: cleanHistoryText, substantive, title: deriveTitle, iso } }));
+  }
   const ranked: { session: { id: string; cwd: string; title: string; titlePersisted: boolean; preview: string; updatedAt: string; messageCount: number }; score: number; snippets: AnyMap[] }[] = [];
   const better = (a: typeof ranked[number], b: typeof ranked[number]) => {
     const n = sortBy === "message_count" ? a.session.messageCount - b.session.messageCount : sortBy === "recency" ? a.session.updatedAt.localeCompare(b.session.updatedAt) : a.score - b.score || a.session.updatedAt.localeCompare(b.session.updatedAt);
@@ -267,7 +281,7 @@ export async function historySearch(params: AnyMap, runtime: HistoryRuntime): Pr
 }
 
 async function streamingSegments(params: AnyMap, runtime: HistoryRuntime, workspace: string, scope: string): Promise<AnyMap> {
-  const budget: HistoryBudget = { maxTotalBytes: 256 * 1024 * 1024, maxFiles: 10000, maxDirectoryEntries: 20000, maxDepth: 32, deadline: Date.now() + 30000, signal: runtime.signal };
+  const budget: HistoryBudget = { maxTotalBytes: 256 * 1024 * 1024, maxFiles: 10000, maxDirectoryEntries: 20000, maxDepth: 32, deadline: Date.now() + 30000, signal: runtime.signal, maxRecordBytes: MAX_INDEXED_RECORD_BYTES };
   const limit = integer(params, "limit", 10, 50), ngram = integer(params, "ngram", 1, 5), top = integer(params, "top_terms", 50, 500);
   const min = integer(params, "min_messages", 0, Number.MAX_SAFE_INTEGER, true);
   const query = String(params.query ?? "").trim(), fold = (x: string) => params.case_sensitive ? x : x.toLowerCase();
@@ -279,8 +293,7 @@ async function streamingSegments(params: AnyMap, runtime: HistoryRuntime, worksp
     const delta = sort === "message_count" ? a.message_count - b.message_count : sort === "recency" ? a.updated_at.localeCompare(b.updated_at) : a._score - b._score || a.updated_at.localeCompare(b.updated_at);
     return (order === "asc" ? delta : -delta) || a.id.localeCompare(b.id);
   };
-  if (existsSync(runtime.root)) files: for await (const file of discoverHistoryFiles(runtime.root, budget)) {
-    if (!file.endsWith(".jsonl")) continue;
+  if (existsSync(runtime.root)) files: for (const { full: file } of await ensureHistoryIndex(runtime.root, budget)) {
     let header: AnyMap | undefined, count = 0, preview = "", title = "", updated = "", best: AnyMap | undefined, ordinal = 0, skipped = false;
     conversationNumber++;
     // Count threshold before stats aggregation without retaining messages.
@@ -377,16 +390,20 @@ export async function historyGet(params: AnyMap, runtime: HistoryRuntime): Promi
   if (typeof params.all_workspaces !== "undefined" && typeof params.all_workspaces !== "boolean") throw new Error("HistoryGet: all_workspaces must be a boolean");
   const all = Boolean(params.all_workspaces), selected = all ? "" : params.workspace_path != null ? canonicalWorkspace(params.workspace_path, "workspace_path") : cwd;
   const id = typeof params.conversation_id === "string" ? params.conversation_id.trim() : ""; if (!id) throw new Error("HistoryGet: conversation_id is required");
-  const maxMessages = integer(params, "max_messages", 20, 100), maxChars = integer(params, "max_chars", 12000, 50000), humanOnly = bool(params, "human_only", false);
+  const entryId = typeof params.entry_id === "string" ? params.entry_id.trim() : "";
+  if (params.entry_id !== undefined && !/^[A-Za-z0-9_-]{1,64}$/.test(entryId)) throw new Error("HistoryGet: entry_id must be an entry id returned by HistorySearch");
+  if (entryId && (params.tail !== undefined || params.offset !== undefined)) throw new Error("HistoryGet: entry_id cannot be combined with tail or offset");
+  // Opening a hit reads a small window around it unless the caller asks for more.
+  const maxMessages = integer(params, "max_messages", entryId ? 7 : 20, 100), maxChars = integer(params, "max_chars", 12000, 50000), humanOnly = bool(params, "human_only", false);
   if (params.tail !== undefined && params.offset !== undefined) throw new Error("HistoryGet: tail and offset are mutually exclusive");
   if (params.offset !== undefined) integer(params, "offset", 0, Number.MAX_SAFE_INTEGER, true);
   if (params.tail !== undefined) integer(params, "tail", 20, 100);
   if (!existsSync(runtime.root)) throw new Error("HistoryGet: conversation not found");
-  const budget: HistoryBudget = { maxTotalBytes: 256 * 1024 * 1024, maxFiles: 10000, maxDirectoryEntries: 20000, maxDepth: 32, deadline: Date.now() + 30000, signal: runtime.signal };
+  const budget: HistoryBudget = { maxTotalBytes: 256 * 1024 * 1024, maxFiles: 10000, maxDirectoryEntries: 20000, maxDepth: 32, deadline: Date.now() + 30000, signal: runtime.signal, maxRecordBytes: MAX_INDEXED_RECORD_BYTES };
   const matches: Session[] = [];
-  let foundInOtherWorkspace = false;
-  for await (const file of discoverHistoryFiles(runtime.root, budget)) {
-    if (!file.endsWith(".jsonl")) continue;
+  let foundInOtherWorkspace = false, targetReasons: string[] = [];
+  const sessions = await ensureHistoryIndex(runtime.root, budget);
+  for (const { full: file, reasons: gaps } of sessions) {
     let header: AnyMap | undefined;
     for await (const { value: entry } of readHistoryRecords(file, budget)) {
       runtime.signal?.throwIfAborted();
@@ -395,12 +412,24 @@ export async function historyGet(params: AnyMap, runtime: HistoryRuntime): Promi
     if (header?.id !== id) continue;
     if (typeof header.cwd !== "string" || !isAbsolute(header.cwd)) continue;
     if (!all && resolve(header.cwd) !== selected) { foundInOtherWorkspace = true; continue; }
-    const candidate = await loadSessionForGet(file, id, maxMessages, budget, maxChars, params.offset, params.tail);
+    // Each conversation is read under its own budget, so one large or damaged
+    // session elsewhere in the store cannot fail this lookup.
+    const own: HistoryBudget = { ...budget, counters: undefined, partialReasons: undefined };
+    if (entryId) {
+      const at = await messageIndexOfEntry(file, entryId, { ...own });
+      if (at < 0) throw new Error("HistoryGet: entry_id not found in this conversation");
+      params.offset = Math.max(0, at - Math.floor((maxMessages - 1) / 2));
+    }
+    const candidate = await loadSessionForGet(file, id, maxMessages, own, maxChars, params.offset, params.tail);
+    // Records of this conversation that could not be indexed are its gaps too.
+    targetReasons.push(...(own.partialReasons ?? []), ...gaps);
     if ((all || resolve(candidate.cwd) === selected) && candidate.id === id) matches.push(candidate);
     if (matches.length > 1) throw new Error("HistoryGet: conversation_id is ambiguous across stored sessions");
   }
   runtime.signal?.throwIfAborted();
-  if (budget.partialReasons?.length) throw new Error(`HistoryGet: lookup incomplete (${budget.partialReasons.join(", ")})`);
+  if (targetReasons.length) throw new Error(`HistoryGet: lookup incomplete (${[...new Set(targetReasons)].join(", ")})`);
+  // Gaps elsewhere in the store matter only when the conversation was not found.
+  if (!matches.length && budget.partialReasons?.length) throw new Error(`HistoryGet: lookup incomplete (${[...new Set(budget.partialReasons)].join(", ")})`);
   if (!matches.length) {
     if (foundInOtherWorkspace && !all)
       throw new Error("HistoryGet: conversation does not match the requested workspace");
@@ -416,7 +445,20 @@ export async function historyGet(params: AnyMap, runtime: HistoryRuntime): Promi
   const selectedMessages = conv.messages;
   const selectedStart = params.offset !== undefined ? start : Math.max(start, total - selectedMessages.length);
   let remaining = maxChars, omitted = start + total - end, filtered = 0, contentTruncated = Boolean((conv as any)._clipped); const messages: AnyMap[] = [];
-  for (let j = selectedMessages.length - 1; j >= 0; j--) {
+  const target = entryId ? selectedMessages.findIndex((m) => m.id === entryId) : -1;
+  if (target >= 0) {
+    // Opening a hit: the entry itself is fitted first (at most 60% of the budget), then its neighbours nearest first,
+    // so a large neighbour can never push the requested entry out of the window.
+    const placed = new Map<number, AnyMap>();
+    const order = [target, ...selectedMessages.map((_, j) => j).filter((j) => j !== target).sort((a, z) => Math.abs(a - target) - Math.abs(z - target) || a - z)];
+    for (const j of order) {
+      const original = selectedMessages[j]; if (humanOnly && j !== target && !["user", "assistant"].includes(original.role)) { filtered++; continue; }
+      const fitted = fitRow(original, j === target ? Math.min(remaining, Math.floor(maxChars * 0.6)) : remaining, false);
+      if (!fitted.row || (j !== target && fitted.truncated && fitted.size < 200)) { omitted++; contentTruncated = true; continue; }
+      remaining -= fitted.size; contentTruncated ||= fitted.truncated; placed.set(j, fitted.row);
+    }
+    for (const j of [...placed.keys()].sort((a, z) => a - z)) messages.push(placed.get(j)!);
+  } else for (let j = selectedMessages.length - 1; j >= 0; j--) {
     const i = selectedStart + j;
     const original = selectedMessages[j]; if (humanOnly && !["user", "assistant"].includes(original.role)) { filtered++; continue; }
     const content = humanOnly ? cleanHistoryText(original.content) : original.content;
@@ -425,7 +467,7 @@ export async function historyGet(params: AnyMap, runtime: HistoryRuntime): Promi
     if (!fitted.row) { omitted += i - start + 1; contentTruncated = true; break; }
     remaining -= fitted.size; contentTruncated ||= fitted.truncated; messages.unshift(fitted.row);
   }
-  return { conversation_id: conv.id, workspace_path: conv.cwd, messages, total_message_count: total, window_start: start, window_end: end, rendered_message_count: messages.length, ...(conv.title ? { title: conv.title } : {}), ...(omitted || contentTruncated ? { truncated: true } : {}), ...(contentTruncated ? { content_truncated: true } : {}), ...(omitted ? { omitted_message_count: omitted } : {}), ...(filtered ? { filtered_message_count: filtered } : {}), ...(!total || !messages.length ? { empty: true } : {}), metadata_truncated: false };
+  return { conversation_id: conv.id, workspace_path: conv.cwd, messages, total_message_count: total, window_start: start, window_end: end, rendered_message_count: messages.length, ...(entryId ? { entry_id: entryId } : {}), ...(conv.title ? { title: conv.title } : {}), ...(omitted || contentTruncated ? { truncated: true } : {}), ...(contentTruncated ? { content_truncated: true } : {}), ...(omitted ? { omitted_message_count: omitted } : {}), ...(filtered ? { filtered_message_count: filtered } : {}), ...(!total || !messages.length ? { empty: true } : {}), metadata_truncated: false };
 }
 
 /** Apply HistoryGet's max_chars cap to the complete serialized JSON envelope. */

@@ -5,8 +5,18 @@
 The uppercase tools use `.pi/lib/tools/swarm-history-tools.ts` and the shared
 `history-reader.ts` / `history-matching.ts` primitives, independently of the UI.
 Search streams records and retains bounded top matches or frequency counters.
-Limits are 1 MiB per record, 256 MiB scanned per call, 10,000 discovered files,
-20,000 directory entries, depth 32 and 30 seconds. Search responses are capped
+It reads an incremental projection of the session files, not the files
+themselves (`.pi/lib/tools/history-index.ts`): a prose tier (user/assistant text)
+for ordinary search and a full tier (plus tool calls and tool-result text) for
+segment/stats search and HistoryGet, kept under the machine-local state
+directory and updated from the bytes appended since the last call. A real store
+is almost entirely bookkeeping entries (11.4 GiB raw against 85 MiB projected in
+the measured case), which is why scanning the raw files covered about a tenth of
+one workspace per call.
+Limits, applied to the projection, are 256 MiB scanned per call, 10,000 discovered files,
+20,000 directory entries, depth 32 and 30 seconds; a raw record above 64 MiB is
+skipped and reported. Index work that does not fit the deadline is reported as
+`indexIncomplete` and resumed by the next call. Search responses are capped
 at 64 KiB. `complete: false` and `partial_reasons` indicate omitted scan work;
 result truncation alone does not mean an incomplete scan. Regex uses RE2 and
 matches individual records; plain terms can match across messages. Metadata
@@ -14,10 +24,65 @@ previews are bounded. Unsupported origin filtering is rejected. Segment/stats
 mode cannot be combined with fields or search_body=false.
 
 Get defaults to current workspace, validates duplicate IDs and refuses an
-incomplete lookup. Cancellation propagates through reads. One registered history
+incomplete read of the requested conversation; gaps elsewhere in the store fail
+it only when the conversation was not found. Cancellation propagates through reads. One registered history
 operation runs at a time; concurrent calls receive a busy error and may retry.
 Stats stops explicitly at its vocabulary budget rather than silently estimating.
 See `docs/audits/history-search-implementation.md` for measured limits and gaps.
+
+## Ranked search, opening a hit, and the search subagent
+
+A plain query (no `regex`, `fields`, `case_sensitive`, `exclude_runtime`, `sort`,
+`order`, and no segment or stats filter) does not use the all-terms matcher. It is
+ranked per entry:
+
+- Documents are user and assistant text and session titles from the prose tier.
+  Reasoning, images, system prompts, extension bookkeeping and the history tools'
+  own calls and results are never documents.
+- Any query term may match, at the start of a word. Stopwords are dropped. Entries
+  are scored with BM25; a session ranks by its best entry, newest first on ties.
+- Each result lists `matches`, each with an `entry_id`, its kind and an excerpt.
+  `HistoryGet` with `conversation_id` and that `entry_id` returns a window of 7
+  messages around the entry; the entry is fitted into `max_chars` before its
+  neighbours, so a large neighbour cannot push it out.
+- The calling session, when the host knows it, is listed last and flagged
+  `current_session`.
+
+After ranking, a search subagent runs by default. It is an isolated Pi process with
+three tools and nothing else: `history_search` (the same ranker over the full tier,
+so tool calls and results are searchable to it, and it can rephrase), `history_read`
+(one entry plus the first words of its neighbours) and `history_submit`, which it
+must call to finish and which ends its run. The parent checks that every submitted
+entry exists in the index and inside the requested scope, moves those sessions to
+the top, and reports them under `agent.selected` with the subagent's reason. If the
+subagent times out (45 s), ends without submitting, or names an entry that does not
+exist, the ranked result is returned unchanged and `agent.status` says what happened.
+
+The subagent costs one model run and about 15 seconds per search, and its output is
+not reproducible. Pass `agent: false` or set `PI_SWARM_HISTORY_AGENT=off` for the
+ranked result alone, which is deterministic and takes well under a second on a warm
+index. `PI_SWARM_HISTORY_AGENT_MODEL` selects its model; otherwise it uses the
+session's. `PI_SWARM_HISTORY_RANKING=legacy` sends plain queries back to the exact
+matcher.
+
+Exact-string lookups belong to `regex` (per message, user and assistant text) or to
+a segment filter (`segment_kind`, `tool_name`) for tool calls and results. Text that
+exists only in bookkeeping entries, system prompts, reasoning or images is not
+searchable by any mode.
+
+Redaction covers key/value assignments, bearer and `gh*`/`sk-` tokens, private-key
+blocks, Slack, AWS, Google and JWT tokens and dashed licence keys. It is applied
+before matching, so searching for a secret finds nothing. The index tiers hold the
+session text verbatim, like the session files they are built from.
+
+How these choices were measured, and what was tried and left out, is in
+`tools/experiments/history-search/RESULTS.md`.
+
+End-to-end checks through real Pi, both with a scripted provider and no model cost:
+`node tools/e2e/history-search-agent.mjs` drives the default subagent (parent tool call,
+child search/read/submit, validated pick listed first, redacted), and
+`node tools/e2e/history-search-ab.mjs` compares the exact matcher with the ranked path
+on synthetic tasks. `--live <provider/model>` on the first runs the child on a real model.
 
 ## Lowercase compatibility tool
 

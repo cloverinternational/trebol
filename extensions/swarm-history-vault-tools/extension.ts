@@ -44,7 +44,7 @@ export function registerSwarmHistoryVaultTools(pi: Pi, options: { historyRoot?: 
       } catch (error) { return failed(name, error); }
     },
   }));
-  const historyRuntime = (ctx: any, signal?: AbortSignal) => ({ root: options.historyRoot ?? historyRootFromContext(ctx ?? sessionContext), cwd: options.cwd ?? ctx?.cwd ?? sessionContext?.cwd ?? pi.getCwd?.() ?? process.cwd(), signal });
+  const historyRuntime = (ctx: any, signal?: AbortSignal) => ({ root: options.historyRoot ?? historyRootFromContext(ctx ?? sessionContext), cwd: options.cwd ?? ctx?.cwd ?? sessionContext?.cwd ?? pi.getCwd?.() ?? process.cwd(), signal, pi, model: (ctx ?? sessionContext)?.model, currentSession: (ctx ?? sessionContext)?.sessionManager?.getSessionId?.() });
   register("HistorySearch", (p, ctx, signal) => historySearch(p, historyRuntime(ctx, signal)));
   register("HistoryGet", (p, ctx, signal) => historyGet(p, historyRuntime(ctx, signal)));
 }

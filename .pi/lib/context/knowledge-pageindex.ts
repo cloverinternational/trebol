@@ -2,6 +2,7 @@ import { ContextIndex, type ContextCitation } from "./page-index-memory.ts";
 import { RetrievalSession } from "./context-retrieval.ts";
 import { openKnowledgeStore, redactKnowledge, type KnowledgeRecord } from "../state/knowledge-store.ts";
 import type { SharedScope } from "../state/shared-memory.ts";
+import { shownRecord, type EvidenceCache } from "../state/answer-evidence.ts";
 
 export const KNOWLEDGE_CANDIDATE_LIMIT = 12;
 const STOP_WORDS = new Set(["about", "after", "answer", "are", "can", "candidate", "cite", "could", "does", "each", "evidence", "file", "find", "for", "from", "have", "how", "into", "its", "live", "memory", "must", "not", "question", "record", "result", "section", "should", "source", "that", "the", "their", "there", "this", "tool", "tools", "was", "were", "what", "when", "where", "which", "with", "would"]);
@@ -91,23 +92,30 @@ export function projectKnowledge(cwd: string, options: {
   const scope = { namespace, workspace: cwd, session: "knowledge-pageindex" };
   const index = new ContextIndex();
   const origins = new Map<string, KnowledgeRecord>();
+  const cache: EvidenceCache = new Map();
+  let unreadableEvents = 0;
   for (const selected of options.scopes ?? ["repository", "worktree", "global"]) {
     const store = openKnowledgeStore({ cwd, root: options.root, scope: selected, namespace });
-    for (const record of store.snapshot()) {
-      if (record.deleted || options.status && record.status !== options.status) continue;
+    const snapshot = store.snapshot();
+    unreadableEvents += store.skippedEvents().length;
+    for (const stored of snapshot) {
+      if (stored.deleted) continue;
+      // Cards carry the status that can be shown now, not the stored claim.
+      const record = shownRecord(cwd, stored, cache);
+      if (options.status && record.status !== options.status) continue;
       const markdown = knowledgeMarkdown(record);
       const source = index.index(`${selected}/${record.id}@${record.revision}`, markdown, scope);
       origins.set(source.data.id, record);
     }
   }
-  return { index, scope, origins };
+  return { index, scope, origins, unreadableEvents };
 }
 
 export function searchKnowledgeTree(cwd: string, query: string, options: {
   root?: string; namespace?: string; scopes?: SharedScope[]; status?: "candidate" | "verified";
   limit?: number; excludeMeta?: boolean;
 } = {}) {
-  const { index, scope, origins } = projectKnowledge(cwd, options);
+  const { index, scope, origins, unreadableEvents } = projectKnowledge(cwd, options);
   const count = Math.min(KNOWLEDGE_CANDIDATE_LIMIT, Math.max(0, options.limit ?? 5));
   const matches = rankedSections(index, scope, query, KNOWLEDGE_CANDIDATE_LIMIT)
     .filter(match => !options.excludeMeta || mechanismQuery(query) || !isRetrievalEvaluation(origins.get(match.sourceId)!)).slice(0, count);
@@ -119,6 +127,6 @@ export function searchKnowledgeTree(cwd: string, query: string, options: {
       source: record.source, excerpt: item.excerpt, citation: item.citation as ContextCitation,
       evidence: record.evidence, untrusted: true };
   }));
-  return { status: !origins.size ? "not-indexed" : evidence.length ? "ok" : "no-result",
-    evidence, untrusted: true, scannedSources: origins.size };
+  return { status: !origins.size ? (unreadableEvents ? "unavailable" : "not-indexed") : evidence.length ? "ok" : "no-result",
+    evidence, untrusted: true, scannedSources: origins.size, unreadableEvents };
 }

@@ -62,6 +62,8 @@ export interface Task {
   sequence?: number;
   /** SHA-256 of the create request (key included) that made this task; absent on tasks persisted before fingerprints. */
   createFingerprint?: string;
+  /** The operation key that created this task. Keys are also per-call aliases for updates; only this one is an idempotency key. */
+  createKey?: string;
 }
 export interface Operation {
   key: string; op: "create" | "update" | "get" | "list"; taskId?: Ref; subject?: string;
@@ -94,7 +96,23 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, statSync, realpathSync } from "node:fs";
 import { resolve as resolvePath, relative as relativePath, isAbsolute } from "node:path";
 
-export type JournalEntry = { type: "pi-swarm-task-state"; data: VersionedSnapshot<State> | State } | OperationEvent;
+/** A tool observation attributed to the task that was focused when it happened. */
+/**
+ * `seq` is the observation's position in the task's audit list when it was
+ * made. Timestamps have millisecond resolution and lifecycle events share
+ * them, so the position is what restores the original order.
+ */
+export type TaskAuditRecord = Omit<AuditEvent, "action"> & { taskId: string; seq?: number };
+/**
+ * `pi-swarm-task-audit`: tool observations appended since the previous entry.
+ * They are deltas, never a snapshot; `pi-swarm-task-state` snapshots carry the
+ * task list and only the created/updated lifecycle events.
+ */
+export interface TaskAuditJournal { schemaVersion: number; events: TaskAuditRecord[] }
+export const TASK_AUDIT_SCHEMA_VERSION = 1;
+/** Buffered tool observations are written once this many are waiting, so a crash loses a bounded tail. */
+export const TASK_AUDIT_FLUSH_EVENTS = 50;
+export type JournalEntry = { type: "pi-swarm-task-state"; data: VersionedSnapshot<State> | State } | { type: "pi-swarm-task-audit"; data: TaskAuditJournal } | OperationEvent;
 export interface State { nextId: number; tasks: Task[]; keys: Record<string, string> }
 /** `evidenceRoots` is host-owned trusted configuration; task input can never set it. */
 export interface TaskManagerOptions { workspaceRoot?: string; evidenceRoots?: readonly string[]; canReadEvidence?: (path: string) => boolean; toolAliases?: Readonly<Record<string, readonly string[]>>; canonicalizeToolEvidence?: (reference: string) => string; sessionEvidenceHints?: () => string; resolveEvidence?: (reference: string) => boolean | string; resolveSessionEvidence?: (reference: string) => boolean }
@@ -414,6 +432,14 @@ export class TaskManager {
   private state: State = { nextId: 1, tasks: [], keys: {} };
   private revision = 0;
   private stats: TaskMetrics = { mutations: 0, reads: 0, failures: 0, lastRevision: 0 };
+  /** Tool observations not yet written to the journal. */
+  private pendingAudit: TaskAuditRecord[] = [];
+  /**
+   * Tool observations that exist only inline in the restored snapshot (written
+   * by a build that kept them there). They move to an audit entry right before
+   * this build writes its first snapshot, which no longer carries them.
+   */
+  private inlineAudit: TaskAuditRecord[] = [];
   constructor(
     private readonly persist?: (entry: JournalEntry) => void,
     private readonly emitOperation?: (event: OperationEvent) => void,
@@ -429,10 +455,22 @@ export class TaskManager {
     const task = this.state.tasks.find(candidate => candidate.status === "in_progress" && candidate.active);
     if (!task) return false;
     const at = event.at ?? new Date().toISOString();
-    (task.audit_events ??= []).push({ action: "tool", at, ...event });
+    const seq = (task.audit_events ??= []).push({ action: "tool", at, ...event }) - 1;
     task.updatedAt = at;
-    this.commit();
+    // An observation is best-effort bookkeeping, not a task mutation: it used
+    // to append a full snapshot of every task on every tool result. Buffer it
+    // and write small deltas at checkpoints instead.
+    this.pendingAudit.push({ ...event, at, taskId: task.id, seq });
+    if (this.pendingAudit.length >= TASK_AUDIT_FLUSH_EVENTS) this.flushAudit();
     return true;
+  }
+  /** Writes buffered tool observations as one `pi-swarm-task-audit` entry. Returns how many were written. */
+  flushAudit(): number {
+    if (!this.pendingAudit.length) return 0;
+    const events = this.pendingAudit;
+    this.pendingAudit = [];
+    this.persist?.({ type: "pi-swarm-task-audit", data: { schemaVersion: TASK_AUDIT_SCHEMA_VERSION, events } });
+    return events.length;
   }
   restore(state: State): void {
     const restored = clone(state);
@@ -495,18 +533,94 @@ export class TaskManager {
     this.state = { nextId: 1, tasks: [], keys: {} };
     this.revision = 0;
     this.stats = { mutations: 0, reads: 0, failures: 0, lastRevision: 0 };
+    // Buffers belong to the session being left; never write them into this one.
+    this.pendingAudit = [];
+    this.inlineAudit = [];
     const replayed = replayLatest<State>(entries, "pi-swarm-task-state", (value) => value as State);
     if (replayed) {
       this.restore(replayed.state);
       this.revision = replayed.revision;
       this.stats.lastRevision = this.revision;
     }
+    this.mergeAuditJournal(entries);
+  }
+  /**
+   * Rebuilds each task's tool observations from the selected snapshot (builds
+   * that predate `pi-swarm-task-audit` kept them inline) plus every audit
+   * entry on the branch. Either source alone is valid, and an observation
+   * present in both is kept once.
+   */
+  private mergeAuditJournal(entries: readonly unknown[]): void {
+    const auditKey = (event: Omit<AuditEvent, "action">) => [event.at, event.tool ?? "", event.toolCallId ?? "", event.outcome ?? "", event.summary ?? ""].join("\u0000");
+    const journaled = new Map<string, { keys: Set<string>; events: { event: AuditEvent; seq: number }[] }>();
+    for (const entry of entries) {
+      if (!isObj(entry)) continue;
+      if (entry.type !== "pi-swarm-task-audit" && !(entry.type === "custom" && entry.customType === "pi-swarm-task-audit")) continue;
+      const data = entry.data;
+      if (!isObj(data) || !Array.isArray(data.events)) continue;
+      // Unknown future layouts fail closed, like task-state snapshots do.
+      if (typeof data.schemaVersion === "number" && data.schemaVersion > TASK_AUDIT_SCHEMA_VERSION) continue;
+      for (const record of data.events) {
+        if (!isObj(record) || typeof record.taskId !== "string" || typeof record.at !== "string") continue;
+        const { taskId, seq, ...rest } = record as unknown as TaskAuditRecord;
+        const event: AuditEvent = { ...rest, action: "tool" };
+        const bucket = journaled.get(taskId) ?? { keys: new Set<string>(), events: [] };
+        journaled.set(taskId, bucket);
+        const key = auditKey(event);
+        if (bucket.keys.has(key)) continue;
+        bucket.keys.add(key);
+        bucket.events.push({ event, seq: typeof seq === "number" && Number.isInteger(seq) && seq >= 0 ? seq : Number.MAX_SAFE_INTEGER });
+      }
+    }
+    const time = (value: string) => { const parsed = Date.parse(value); return Number.isNaN(parsed) ? 0 : parsed; };
+    for (const task of this.state.tasks) {
+      const bucket = journaled.get(task.id);
+      const inlineKeys = new Set<string>();
+      for (const [seq, event] of (task.audit_events ?? []).entries()) {
+        if (event.action !== "tool") continue;
+        const key = auditKey(event);
+        inlineKeys.add(key);
+        if (!bucket?.keys.has(key)) {
+          const { action: _action, ...rest } = event;
+          this.inlineAudit.push({ ...rest, taskId: task.id, seq });
+        }
+      }
+      const added = (bucket?.events ?? []).filter(item => !inlineKeys.has(auditKey(item.event)));
+      if (!added.length) continue;
+      // Each observation returns to the position it was made at. That is exact
+      // for a journal written by one build; after a downgrade and back, the
+      // positions of the two builds interleave approximately.
+      const merged = [...(task.audit_events ?? [])];
+      for (const item of added.map((value, index) => ({ ...value, index })).sort((a, b) => a.seq - b.seq || a.index - b.index))
+        merged.splice(Math.min(item.seq, merged.length), 0, item.event);
+      task.audit_events = merged;
+      // A snapshot does not record the `updatedAt` an observation set after it.
+      const last = added.reduce((latest, item) => time(item.event.at) > time(latest) ? item.event.at : latest, task.updatedAt);
+      if (time(last) > time(task.updatedAt)) task.updatedAt = last;
+    }
   }
   private commit(): void {
     this.revision++;
     this.stats.mutations++;
     this.stats.lastRevision = this.revision;
-    this.persist?.({ type: "pi-swarm-task-state", data: snapshot(this.snapshot(), this.revision) });
+    this.persistState();
+  }
+  /**
+   * Appends the authoritative snapshot, synchronously, for every successful
+   * mutation: a create/update is in the journal before its result is returned.
+   * It is the complete task list (so any build restores from this entry alone)
+   * minus tool observations, which made every snapshot larger than the
+   * previous one and now live in audit entries written just before it.
+   */
+  private persistState(): void {
+    if (this.inlineAudit.length) {
+      this.pendingAudit = [...this.inlineAudit, ...this.pendingAudit];
+      this.inlineAudit = [];
+    }
+    this.flushAudit();
+    const durable: State = { nextId: this.state.nextId, keys: this.state.keys, tasks: this.state.tasks.map(task =>
+      task.audit_events?.some(event => event.action === "tool") ? { ...task, audit_events: task.audit_events.filter(event => event.action !== "tool") } : task) };
+    this.persist?.({ type: "pi-swarm-task-state", data: snapshot(durable, this.revision) });
   }
   private find(id: string): Task | undefined { return this.state.tasks.find(t => t.id === id); }
   private resolve(ref: Ref | undefined, local: Record<string, string>): string | Failure {
@@ -807,7 +921,10 @@ export class TaskManager {
       const operationBefore = this.snapshot(), localBefore = { ...local };
       // Create keys are idempotency keys for retries. Update keys are ordinary
       // per-call aliases and may intentionally be reused as work progresses.
-      const existingId = op.op === "create" ? this.state.keys[op.key] : undefined;
+      // The ledger also holds update aliases: a key that only ever updated a
+      // task created nothing, so a create may use it (and then owns it).
+      const ledgerId = op.op === "create" ? this.state.keys[op.key] : undefined;
+      const existingId = ledgerId === undefined ? undefined : this.isCreateKey(ledgerId, op.key) ? ledgerId : this.legacyCreateOf(op);
       let result: Result;
       try {
         result = existingId ? this.replayedCreate(op, existingId) : this.run(op, local);
@@ -820,7 +937,12 @@ export class TaskManager {
       if (result.status === "succeeded" && !existingId &&
         (op.op === "create" || (op.op === "update" && op.status !== "deleted"))) {
         const produced = result.data as any;
-        if (produced?.task?.id) { this.state.keys[op.key] = produced.task.id; local[op.key] = produced.task.id; }
+        if (produced?.task?.id) {
+          local[op.key] = produced.task.id;
+          // An update alias never displaces another task's create key in the
+          // persistent ledger: a retried create must still find its task.
+          if (op.op === "create" || !this.state.tasks.some(task => task.createKey === op.key && task.id !== produced.task.id)) this.state.keys[op.key] = produced.task.id;
+        }
       }
       if (result.status === "failed") {
         stopped = true;
@@ -852,6 +974,17 @@ export class TaskManager {
       mode: params.mode ?? "sequential", status, results: clone(results), at: new Date().toISOString(),
     } });
     return batch;
+  }
+  /** Tasks persisted before `createKey` cannot tell, and keep the conservative answer. */
+  private isCreateKey(id: string, key: string): boolean {
+    const task = this.find(id);
+    return !task || task.createKey === undefined || task.createKey === key;
+  }
+  /** A task persisted before `createKey` that this exact create request made, if an alias now hides it. */
+  private legacyCreateOf(op: Operation): string | undefined {
+    const fingerprint = this.createFingerprint(op);
+    return this.state.tasks.find(task => task.createKey === undefined && (task.createFingerprint !== undefined ? task.createFingerprint === fingerprint
+      : task.subject === op.subject?.trim() && JSON.stringify(sortKeysDeep(task.questions ?? [])) === JSON.stringify(sortKeysDeep(op.questions ?? []))))?.id;
   }
   /** Identifies a create request; the same key with a different request is a conflict, not a retry. */
   private createFingerprint(op: Operation): string {
@@ -891,7 +1024,7 @@ export class TaskManager {
       for (const d of blocks as string[]) if (!this.find(d)) return {key:op.key,op:op.op,status:"failed",error:fail("not_found",`task ${d} not found`)};
       const owner = op.owner_id ?? "";
       const sequence = this.state.tasks.filter(t => (t.owner_id ?? "") === owner).reduce((max, t) => Math.max(max, t.sequence ?? 0), 0) + 1;
-      const now = goNow(), task: Task = { id:String(this.state.nextId++), subject:op.subject!.trim(), description:op.description, activeForm:op.activeForm, category:op.category ?? this.inferCategory(`${op.subject} ${op.description ?? ""}`), priority:op.priority ?? "medium", metadata:op.metadata&&clone(op.metadata), parentTaskId:parentId, owner_id:op.owner_id, questions: op.questions ? clone(op.questions) : undefined, answers: undefined, status:op.status === "in_progress" || op.status === "completed" ? op.status : "pending", active:op.status === "in_progress" || op.active === true, dependsOn:[...new Set(deps as string[])], notes:op.addNote ? [op.addNote] : [], typed_notes: op.addNote && op.noteType ? [{text:op.addNote,type:op.noteType,at:now}] : undefined, audit_events:[{action:"created",at:now}], createdAt:now, updatedAt:now, sequence, createFingerprint:this.createFingerprint(op) };
+      const now = goNow(), task: Task = { id:String(this.state.nextId++), subject:op.subject!.trim(), description:op.description, activeForm:op.activeForm, category:op.category ?? this.inferCategory(`${op.subject} ${op.description ?? ""}`), priority:op.priority ?? "medium", metadata:op.metadata&&clone(op.metadata), parentTaskId:parentId, owner_id:op.owner_id, questions: op.questions ? clone(op.questions) : undefined, answers: undefined, status:op.status === "in_progress" || op.status === "completed" ? op.status : "pending", active:op.status === "in_progress" || op.active === true, dependsOn:[...new Set(deps as string[])], notes:op.addNote ? [op.addNote] : [], typed_notes: op.addNote && op.noteType ? [{text:op.addNote,type:op.noteType,at:now}] : undefined, audit_events:[{action:"created",at:now}], createdAt:now, updatedAt:now, sequence, createFingerprint:this.createFingerprint(op), createKey:op.key };
       this.state.tasks.push(task);
       if (task.status === "in_progress") for (const other of this.state.tasks) if (other.id !== task.id) other.active = false;
       for (const d of blocks as string[]) {
@@ -1122,6 +1255,13 @@ export function registerTaskManage(pi: { registerTool(tool: unknown): void; appe
   };
   pi.on("session_start", bindSession);
   pi.on("session_switch", bindSession);
+  // Tool observations are buffered (see appendActiveAuditEvent). These are the
+  // checkpoints that bound what a crash can lose; they are registered on Pi
+  // directly so hook warm-up or a disabled hook group cannot skip them. A `pi`
+  // captured before session replacement throws on use, and bookkeeping must
+  // never break a shutdown path.
+  const flushAudit = () => { try { manager.flushAudit(); } catch { /* best-effort */ } };
+  for (const event of ["agent_end", "session_before_compact", "session_shutdown"]) pi.on(event, flushAudit);
   options.sessionEvidenceHints ??= () => {
     const counts = new Map<string, number>();
     for (const name of sessionResultNames(sessionManager)) {

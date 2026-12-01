@@ -6,6 +6,10 @@ const SECRET_KEYS = String.raw`(?:api[_-]?key|access[_-]?token|auth|secret|passw
 const REDACT_ASSIGNMENT = new RegExp(String.raw`(["']?${SECRET_KEYS}["']?\s*:\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}&]+)|(["']?${SECRET_KEYS}["']?\s*=\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}&]+)`, "gi");
 const REDACT_BEARER = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const REDACT_TOKEN = /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g;
+// Families the assignment/bearer patterns above cannot see: multi-line key blocks, vendor-prefixed keys, dashed licence keys.
+const REDACT_PRIVATE_KEY = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g;
+const REDACT_VENDOR = /\b(?:xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,})\b/g;
+const REDACT_LICENSE = /\b[A-Z0-9]{4,6}(?:-[A-Z0-9]{4,6}){3,}\b/g;
 
 export function compileHistoryRegex(pattern: string, caseSensitive = false): Pick<RE2, "test" | "exec"> {
   if (typeof pattern !== "string") throw new TypeError("pattern must be a string");
@@ -15,7 +19,7 @@ export function compileHistoryRegex(pattern: string, caseSensitive = false): Pic
 
 export function redactHistoryText(text: string): string {
   if (typeof text !== "string") throw new TypeError("text must be a string");
-  return text.replace(/(Authorization\s*:\s*)(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1$2 [REDACTED]").replace(REDACT_ASSIGNMENT, (_match, jsonPrefix, _jsonValue, assignmentPrefix) => `${jsonPrefix ?? assignmentPrefix}[REDACTED]`).replace(REDACT_BEARER, "Bearer [REDACTED]").replace(REDACT_TOKEN, "[REDACTED]");
+  return text.replace(REDACT_PRIVATE_KEY, "[REDACTED PRIVATE KEY]").replace(/(Authorization\s*:\s*)(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1$2 [REDACTED]").replace(REDACT_ASSIGNMENT, (_match, jsonPrefix, _jsonValue, assignmentPrefix) => `${jsonPrefix ?? assignmentPrefix}[REDACTED]`).replace(REDACT_BEARER, "Bearer [REDACTED]").replace(REDACT_TOKEN, "[REDACTED]").replace(REDACT_VENDOR, "[REDACTED]").replace(REDACT_LICENSE, "[REDACTED]");
 }
 
 export function truncateUtf8(text: string, bytes: number): string {

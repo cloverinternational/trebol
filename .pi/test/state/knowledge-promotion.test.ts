@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { openKnowledgeStore } from "../../lib/state/knowledge-store.ts";
@@ -9,8 +9,11 @@ it("requires explicit approval of the exact revision and preserves the project r
   const root = mkdtempSync(join(tmpdir(), "promotion-test-"));
   const options = { cwd: join(root, "project"), root: join(root, "store") };
   try {
+    mkdirSync(options.cwd, { recursive: true }); writeFileSync(join(options.cwd, "preferences.md"), "# Preferences\n\nConcise summaries.\n");
     const local = openKnowledgeStore(options);
-    const record = local.put({ text: "User prefers concise execution summaries.", status: "verified", evidence: [{ ref: "user:explicit-preference" }] });
+    const record = local.put({ text: "User prefers concise execution summaries.", status: "verified", evidence: [{ ref: "preferences.md#Preferences", quote: "# Preferences" }] });
+    const unresolved = local.put({ text: "User prefers tabs.", status: "verified", evidence: [{ ref: "user:explicit-preference" }] });
+    await expect(promoteGlobalKnowledge({ ...options, scope: "repository", id: unresolved.id, isCurrent: () => true, confirm: async () => true })).rejects.toThrow(/no longer resolves/);
     const input = { ...options, scope: "repository" as const, id: record.id, isCurrent: () => true };
     expect((await promoteGlobalKnowledge({ ...input, confirm: async () => false })).status).toBe("declined");
     expect(openKnowledgeStore({ ...options, scope: "global" }).list()).toEqual([]);

@@ -45,7 +45,11 @@ describe("Swarm history and vault surfaces", () => {
     const runtime = await fixture();
     const query = await historySearch({ query: "banana", snippet: true, scope: "current" }, runtime);
     expect(query.results.map((x: any) => x.id)).toEqual(["session-two", "session-one"]);
-    expect(query.results[0].snippets[0]).toMatchObject({ field: "body" });
+    // A plain query is ranked per entry and names the matching entries instead of field snippets.
+    expect(query.ranking).toBe("bm25");
+    expect(query.results[0].matches[0]).toMatchObject({ kind: expect.stringMatching(/user|assistant/), entry_id: expect.any(String) });
+    const exact = await historySearch({ query: "banana", snippet: true, scope: "current", sort: "relevance" }, runtime);
+    expect(exact.results[0].snippets[0]).toMatchObject({ field: "body" });
     const regex = await historySearch({ regex: "PR #\\d{3}", scope: "current" }, runtime);
     expect(regex.results.map((x: any) => x.id)).toEqual(["session-two"]);
     const stats = await historySearch({ stats: true, ngram: 1, top_terms: 20 }, runtime);
