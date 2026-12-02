@@ -4,6 +4,14 @@ Release metadata is kept in `package.json`, `update-manifest.json`, and this fil
 
 ## [Unreleased]
 
+### Added
+
+- Hoja tasks carry a visual brief: every created issue, every description rewrite and the completion comment send an
+  `html` artifact (`buildTaskArtifact` / `buildCompletionArtifact` in `.pi/lib/claw/hoja.ts`). The brief shows the task
+  text, its parent and its acceptance checklist; the evidence page lists each question with its answer and evidence.
+  Descriptions and comment bodies are unchanged. If the server refuses only the artifact, that one write is retried
+  without it; an older server that does not know the field stops receiving artifacts for the session.
+
 ## [0.11.2] - 2026-12-01
 
 ### Fixed
