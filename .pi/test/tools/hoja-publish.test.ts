@@ -1,7 +1,7 @@
 import { describe as group, expect, it } from "vitest";
 import {
-	buildCompletionArtifact, buildTaskArtifact, HojaArtifactRefusal, HojaClient, HojaProjectError, HojaRequestError,
-	stripArtifactLine, type IssueView,
+	ARTIFACT_CONTENT_MAX_BYTES, buildCompletionArtifact, buildTaskArtifact, fitBriefContent, HojaArtifactRefusal, HojaClient,
+	HojaProjectError, HojaRequestError, stripArtifactLine, type HojaBrief, type IssueView,
 } from "../../lib/claw/hoja.ts";
 import {
 	HOJA_TASK_ENTRY, publicationNote, publishBatch, readbackMismatch, replayHojaRecords, taskMarker,
@@ -699,67 +699,198 @@ group("task artifacts (HOJ-1038)", () => {
 	const oldServer = { errors: [{ message: 'Variable "$input" got invalid value; Field "artifact" is not defined by type "TaskCreateInput".' }] };
 	const bytes = (text: string) => new TextEncoder().encode(text).length;
 
-	it("sends an html artifact with the task and leaves the description exactly as before", async () => {
+	const brief = (artifact: { content: string }) => JSON.parse(artifact.content) as { kind: string; goal: string; blocks: any[]; title?: unknown };
+	/** Every string is non-empty and every array has at least one entry: the server refuses both. */
+	const assertNoEmpty = (value: unknown, path = "brief"): void => {
+		if (typeof value === "string") { expect(value.length, path).toBeGreaterThan(0); return; }
+		if (Array.isArray(value)) {
+			expect(value.length, path).toBeGreaterThan(0);
+			value.forEach((item, index) => assertNoEmpty(item, `${path}[${index}]`));
+			return;
+		}
+		if (value && typeof value === "object") for (const [key, item] of Object.entries(value)) assertNoEmpty(item, `${path}.${key}`);
+	};
+	const questionsOf = (count: number, answered = false) => Array.from({ length: count }, (_, i) => ({ text: `Criterion ${i + 1}`, ...(answered ? { answer: "yes" } : {}) }));
+
+	it("sends a component brief with the task and leaves the description exactly as before", async () => {
 		const { client, requests } = scripted(created);
 		await client.createIssue(RESOLVED, "Ship board", "Body text", "In Progress", {
 			brief: { description: "Body text", questions: [{ text: "Tests pass" }], parentIdentifier: "TREBOL-0" },
 		});
 		const input = requests[0].variables.input;
 		expect(input.description).toBe("Body text");
-		expect(input.artifact).toMatchObject({ title: "Ship board", kind: "html" });
+		expect(input.artifact).toMatchObject({ title: "Ship board", kind: "component" });
 		expect(input.artifact.content).toContain("Tests pass");
-		expect(input.artifact.content).toContain("Sub-task of TREBOL-0");
+		expect(input.artifact.content).toContain("Sub-task of");
 		expect(input.artifact).not.toHaveProperty("height");
 	});
 
-	it("escapes hostile task text and never emits a script, a remote resource or a URL attribute", () => {
-		const hostile = buildTaskArtifact({
-			title: '<script>alert("x")</script>',
-			description: '<img src="https://evil.example/a.png" onerror="alert(1)"> & "quotes" \'single\'',
-			questions: [{ text: '"><script>steal()</script>' }, { text: "<a href='//x.example'>link</a>" }],
-			parentIdentifier: '<b>TREBOL-9</b>',
+	it("builds a task brief from a description, questions and a parent", () => {
+		const artifact = buildTaskArtifact({
+			title: "Ship board",
+			description: "Ship the board. Then more details.\n\nSecond paragraph.",
+			questions: [{ text: "Tests pass", answer: "yes" }, { text: "Docs" }],
+			parentIdentifier: "TREBOL-0",
 		});
-		const html = hostile.content;
-		expect(hostile.title).toBe('<script>alert("x")</script>');
-		expect(html).not.toMatch(/<script/i);
-		expect(html).not.toMatch(/<img|<a\b/i);
-		expect(html).not.toMatch(/(src|href)\s*=\s*["']?(https?:|\/\/)/i);
-		expect(html).toContain("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;");
-		expect(html).toContain("&lt;img src=&quot;https://evil.example/a.png&quot; onerror=&quot;alert(1)&quot;&gt; &amp; &quot;quotes&quot; &#39;single&#39;");
-		expect(html).toContain("&lt;b&gt;TREBOL-9&lt;/b&gt;");
-		expect(html).toContain("<style>");
+		expect(artifact).toEqual({ title: "Ship board", kind: "component", content: expect.any(String) });
+		const parsed = brief(artifact);
+		expect(parsed.kind).toBe("brief");
+		expect(parsed).not.toHaveProperty("title");
+		expect(parsed.goal).toBe("Ship the board.");
+		expect(parsed.blocks).toEqual([
+			{ type: "facts", items: [{ label: "Sub-task of", value: "TREBOL-0" }] },
+			{ type: "text", text: "Then more details.\n\nSecond paragraph." },
+			{ type: "checklist", title: "Acceptance criteria", items: [{ label: "Tests pass", done: true }, { label: "Docs", done: false }] },
+		]);
+		assertNoEmpty(parsed);
 	});
 
-	it("renders the acceptance checklist with ticks for answered questions and an 'and N more' line when long", () => {
-		const questions = Array.from({ length: 45 }, (_, i) => ({ text: `Criterion ${i + 1}`, ...(i === 0 ? { answer: "yes" } : {}) }));
-		const html = buildTaskArtifact({ title: "Long", questions }).content;
-		expect(html).toContain("Criterion 1<");
-		expect(html).toContain("&#10003;");
-		expect(html).toContain("and 5 more");
-		expect(html).not.toContain("Criterion 41<");
-		expect(html).toContain("1 of 45 answered");
+	it("uses the task title as the goal when there is no description, and omits the text block", () => {
+		const parsed = brief(buildTaskArtifact({ title: "Fix login", questions: [{ text: "Q1" }] }));
+		expect(parsed.goal).toBe("Fix login");
+		expect(parsed.blocks).toEqual([{ type: "checklist", title: "Acceptance criteria", items: [{ label: "Q1", done: false }] }]);
+		assertNoEmpty(parsed);
 	});
 
-	it("keeps every page under the server byte limit even with maximal hostile input", () => {
-		const questions = Array.from({ length: 200 }, () => ({ text: "<&>\"'".repeat(120), answer: "x", evidence: "<".repeat(900) }));
-		const brief = buildTaskArtifact({ title: "\"<".repeat(200), description: "&<>\"'\n\n".repeat(2000), questions });
-		const completion = buildCompletionArtifact({ title: "<".repeat(300), questions });
-		expect(bytes(brief.content)).toBeLessThan(200_000);
-		expect(bytes(completion.content)).toBeLessThan(200_000);
-		expect(brief.title.length).toBeLessThanOrEqual(120);
-		expect(completion.title.length).toBeLessThanOrEqual(120);
+	it("emits the 'No acceptance criteria yet.' note when there is nothing else to show", () => {
+		const artifact = buildTaskArtifact({ title: "Bare" });
+		const parsed = brief(artifact);
+		expect(parsed.goal).toBe("Bare");
+		expect(parsed.blocks).toEqual([{ type: "note", tone: "info", text: "No acceptance criteria yet." }]);
+		assertNoEmpty(parsed);
 	});
 
-	it("builds a completion evidence page with each answer and its evidence, and no script", () => {
-		const page = buildCompletionArtifact({ title: "Ship", questions: [
-			{ text: "Tests pass", answer: "Yes <all>", evidence: "npm test; .pi/test/x.test.ts#L3" },
+	it("cuts the artifact title to 80 characters with an ellipsis, and uses 'Task' for an empty title", () => {
+		const long = buildTaskArtifact({ title: "a".repeat(100) });
+		expect(long.title).toHaveLength(80);
+		expect(long.title.endsWith("…")).toBe(true);
+		expect(buildTaskArtifact({ title: "   " }).title).toBe("Task");
+	});
+
+	it("keeps underscores in the goal and drops backticks, emphasis marks and link targets", () => {
+		const parsed = brief(buildTaskArtifact({ title: "T", description: "Task `has_service` must [see docs](https://x.test) *now*. Later." }));
+		expect(parsed.goal).toBe("Task has_service must see docs now.");
+	});
+
+	it("gives 25 criteria three checklist blocks of 10, 10 and 5, only the first titled", () => {
+		const parsed = brief(buildTaskArtifact({ title: "Many", questions: questionsOf(25) }));
+		const checklists = parsed.blocks.filter((block) => block.type === "checklist");
+		expect(checklists.map((block) => block.items.length)).toEqual([10, 10, 5]);
+		expect(checklists.map((block) => block.title)).toEqual(["Acceptance criteria", undefined, undefined]);
+		assertNoEmpty(parsed);
+	});
+
+	it("never exceeds 12 blocks, and ends an overflow with the 'and N more' note", () => {
+		const parsed = brief(buildTaskArtifact({ title: "Huge", questions: questionsOf(200) }));
+		expect(parsed.blocks.length).toBeLessThanOrEqual(12);
+		expect(parsed.blocks).toHaveLength(12);
+		expect(parsed.blocks.at(-1)).toEqual({ type: "note", tone: "info", text: "and 90 more acceptance criteria" });
+		assertNoEmpty(parsed);
+
+		const withContext = brief(buildTaskArtifact({ title: "Huge", description: "Goal.\n\nMore text.", parentIdentifier: "TREBOL-9", questions: questionsOf(200) }));
+		expect(withContext.blocks.length).toBeLessThanOrEqual(12);
+		expect(withContext.blocks.at(-1).type).toBe("note");
+		assertNoEmpty(withContext);
+	});
+
+	it("cuts a long description to 4000 characters in total, with an accurate 'and N more characters' line", () => {
+		const rest = "a".repeat(5000);
+		const parsed = brief(buildTaskArtifact({ title: "Long", description: `Goal sentence.\n\n${rest}` }));
+		const text = parsed.blocks.find((block) => block.type === "text").text as string;
+		expect(text.length).toBeLessThanOrEqual(4000);
+		const match = /\n\n… and (\d+) more characters$/.exec(text);
+		expect(match).not.toBeNull();
+		const kept = text.slice(0, match!.index).length;
+		expect(kept + Number(match![1])).toBe(rest.length);
+		assertNoEmpty(parsed);
+	});
+
+	it("carries hostile text as plain data inside the JSON, with no HTML produced", () => {
+		const artifact = buildTaskArtifact({
+			title: '<script>alert("x")</script>',
+			description: 'Plain goal.\n\n<img src="https://evil.example/a.png" onerror="alert(1)">',
+			questions: [{ text: '"><script>steal()</script>' }],
+			parentIdentifier: "<b>TREBOL-9</b>",
+		});
+		expect(artifact.kind).toBe("component");
+		expect(artifact.title).toBe('<script>alert("x")</script>');
+		expect(brief(artifact).blocks[1].text).toContain('<img src="https://evil.example/a.png"');
+		expect(brief(artifact).blocks[0].items[0].value).toBe("<b>TREBOL-9</b>");
+	});
+
+	it("builds the completion brief: goal, ticks, and one text block per answer with its evidence", () => {
+		const artifact = buildCompletionArtifact({ title: "Ship", questions: [
+			{ text: "Tests pass", answer: "Yes", evidence: "npm test; .pi/test/x.test.ts#L3" },
 			{ text: "Docs", answer: "" },
+			{ text: "Lint", answer: "ok" },
 		] });
-		expect(page.content).toContain("1 of 2 acceptance criteria answered.");
-		expect(page.content).toContain("Yes &lt;all&gt;");
-		expect(page.content).toContain("<code>npm test</code> <code>.pi/test/x.test.ts#L3</code>");
-		expect(page.content).toContain("(unanswered)");
-		expect(page.content).not.toMatch(/<script/i);
+		expect(artifact.title).toBe("Evidence: Ship");
+		expect(artifact.kind).toBe("component");
+		const parsed = brief(artifact);
+		expect(parsed.kind).toBe("brief");
+		expect(parsed).not.toHaveProperty("title");
+		expect(parsed.goal).toBe("2 of 3 acceptance criteria answered.");
+		expect(parsed.blocks).toEqual([
+			{ type: "checklist", title: "Acceptance criteria", items: [
+				{ label: "Tests pass", done: true }, { label: "Docs", done: false }, { label: "Lint", done: true },
+			] },
+			{ type: "text", title: "1. Tests pass", text: "Yes\n\n`npm test` `.pi/test/x.test.ts#L3`" },
+			{ type: "text", title: "3. Lint", text: "ok" },
+		]);
+		assertNoEmpty(parsed);
+	});
+
+	it("gives the completion brief a goal and a note when there are no criteria, and a note after too many answers", () => {
+		expect(brief(buildCompletionArtifact({ title: "Ship", questions: [] }))).toMatchObject({
+			goal: "No acceptance criteria.", blocks: [{ type: "note", text: "No acceptance criteria." }],
+		});
+		const many = brief(buildCompletionArtifact({ title: "Ship", questions: questionsOf(15, true) }));
+		expect(many.blocks).toHaveLength(12);
+		expect(many.blocks.at(-1)).toEqual({ type: "note", tone: "info", text: "and 6 more answers" });
+		assertNoEmpty(many);
+	});
+
+	it("cuts the completion title to 80 characters and each answer's title to 60", () => {
+		expect(buildCompletionArtifact({ title: "x".repeat(200), questions: [] }).title).toHaveLength(80);
+		const parsed = brief(buildCompletionArtifact({ title: "Ship", questions: [{ text: "q".repeat(200), answer: "a" }] }));
+		expect(parsed.blocks[1].title.length).toBeLessThanOrEqual(60);
+		expect(parsed.blocks[1].title.startsWith("1. ")).toBe(true);
+	});
+
+	it("shortens the longest text blocks until the content is within the byte limit, keeping valid tails", () => {
+		const block = (n: number) => ({ type: "text", title: `T${n}`, text: "中".repeat(4000) });
+		const oversize = { kind: "brief" as const, goal: "Goal.", blocks: [block(1), block(2), block(3)] };
+		expect(new TextEncoder().encode(JSON.stringify(oversize)).length).toBeGreaterThan(ARTIFACT_CONTENT_MAX_BYTES);
+		const content = fitBriefContent(oversize);
+		expect(new TextEncoder().encode(content).length).toBeLessThanOrEqual(ARTIFACT_CONTENT_MAX_BYTES);
+		const fitted = JSON.parse(content);
+		const halved = fitted.blocks.filter((item: { text: string }) => /\n\n… and \d+ more characters$/.test(item.text));
+		expect(halved.length).toBeGreaterThan(0);
+		for (const item of halved) {
+			const hidden = Number(/(\d+) more characters$/.exec(item.text)![1]);
+			expect(item.text.slice(0, item.text.indexOf("\n\n… and ")).length + hidden).toBe(4000);
+		}
+		assertNoEmpty(fitted);
+	});
+
+	it("shortens checklist labels when there is no text left to shorten, and leaves a small brief unchanged", () => {
+		const labels = Array.from({ length: 90 }, () => ({ label: "中".repeat(160), done: false }));
+		const oversize: HojaBrief = { kind: "brief", goal: "Goal.", blocks: [
+			{ type: "checklist", title: "Acceptance criteria", items: labels.slice(0, 10) },
+			{ type: "checklist", items: labels.slice(10, 20) },
+			{ type: "checklist", items: labels.slice(20, 30) },
+			{ type: "checklist", items: labels.slice(30, 40) },
+			{ type: "checklist", items: labels.slice(40, 50) },
+			{ type: "checklist", items: labels.slice(50, 60) },
+			{ type: "checklist", items: labels.slice(60, 70) },
+			{ type: "checklist", items: labels.slice(70, 80) },
+			{ type: "checklist", items: labels.slice(80, 90) },
+		] };
+		const content = fitBriefContent(oversize);
+		expect(new TextEncoder().encode(content).length).toBeLessThanOrEqual(ARTIFACT_CONTENT_MAX_BYTES);
+		assertNoEmpty(JSON.parse(content));
+		const small: HojaBrief = { kind: "brief", goal: "Goal.", blocks: [{ type: "note", text: "Hi." }] };
+		expect(fitBriefContent(small)).toBe(JSON.stringify(small));
 	});
 
 	it("retries once without the artifact when the server refuses it, and returns the retry's result", async () => {
@@ -804,7 +935,7 @@ group("task artifacts (HOJ-1038)", () => {
 	it("re-sends the artifact on every description rewrite, and retries without it on a refusal", async () => {
 		const { client, requests } = scripted({ data: { taskUpdate: { success: true } } }, artifactRefused, { data: { taskUpdate: { success: true } } });
 		await client.setDescription("i1", "Rewritten", buildTaskArtifact({ title: "Ship", questions: [{ text: "Q" }] }));
-		expect(requests[0].variables.input).toMatchObject({ description: "Rewritten", artifact: { kind: "html" } });
+		expect(requests[0].variables.input).toMatchObject({ description: "Rewritten", artifact: { kind: "component" } });
 		expect(requests[0].variables.input.artifact.content).toContain("Q");
 		await client.setDescription("i1", "Again", buildTaskArtifact({ title: "Ship" }));
 		expect(requests[2].variables.input).toEqual({ description: "Again" });
@@ -815,7 +946,7 @@ group("task artifacts (HOJ-1038)", () => {
 		const { client, requests } = scripted(artifactRefused, ok, ok);
 		await client.comment("i1", "**Done.**", buildCompletionArtifact({ title: "Ship", questions: [] }));
 		expect(requests).toHaveLength(2);
-		expect(requests[0].variables.input).toMatchObject({ taskId: "i1", body: "**Done.**", artifact: { kind: "html" } });
+		expect(requests[0].variables.input).toMatchObject({ taskId: "i1", body: "**Done.**", artifact: { kind: "component" } });
 		expect(requests[1].variables.input).toEqual({ taskId: "i1", body: "**Done.**" });
 		await client.comment("i1", "**Done.** again");
 		expect(requests[2].variables.input).toEqual({ taskId: "i1", body: "**Done.** again" });
@@ -884,7 +1015,7 @@ group("lifecycle writes with a simulated server line (HOJ-1038)", () => {
 		expect(first.error).toBeUndefined();
 		expect(server.calls.descriptions).toHaveLength(1);
 		expect(server.calls.descriptions[0].description).toBe("Human text\n\n## Acceptance criteria\n\n- [ ] Tests pass");
-		expect(server.calls.descriptions[0].artifact).toMatchObject({ title: "Ship", kind: "html" });
+		expect(server.calls.descriptions[0].artifact).toMatchObject({ title: "Ship", kind: "component" });
 		expect(server.calls.descriptions[0].artifact.content).toContain("Tests pass");
 
 		// The stored text now starts with the server line. A second pass must see the same checklist and write nothing.
@@ -902,8 +1033,8 @@ group("lifecycle writes with a simulated server line (HOJ-1038)", () => {
 		const first = await sync(server.writer, facts);
 		expect(first.error).toBeUndefined();
 		expect(server.calls.comments).toHaveLength(1);
-		expect(server.calls.comments[0].artifact).toMatchObject({ title: "Evidence: Ship", kind: "html" });
-		expect(server.calls.comments[0].artifact.content).toContain("<code>npm test</code>");
+		expect(server.calls.comments[0].artifact).toMatchObject({ title: "Evidence: Ship", kind: "component" });
+		expect(server.calls.comments[0].artifact.content).toContain("`npm test`");
 		expect(server.issue.state).toBe("Done");
 
 		const again = await sync(server.writer, facts, first.record);
