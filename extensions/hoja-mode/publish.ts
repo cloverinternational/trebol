@@ -481,6 +481,12 @@ export async function publishBatch(params: unknown, batch: unknown, context: Pub
 			created = await writer.createIssue(resolved, title, description, state, {
 				...(parentIssueId ? { parentId: parentIssueId } : {}),
 				...(candidate.priority !== undefined ? { priority: candidate.priority } : {}),
+				// The brief uses the task's own text and its questions; the description sent is unchanged.
+				brief: {
+					...(candidate.description?.trim() ? { description: candidate.description } : {}),
+					questions: candidate.facts.questions,
+					...(parent?.identifier ? { parentIdentifier: parent.identifier } : {}),
+				},
 			});
 		} catch (error) {
 			// An ambiguous failure may have committed. Keep the fingerprint so the next attempt reconciles first.

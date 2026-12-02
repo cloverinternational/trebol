@@ -206,10 +206,10 @@ linked issue by `extensions/hoja-mode/lifecycle.ts`.
 
 | Task event | Hoja write |
 | --- | --- |
-| Issue created | description: the task's own Markdown, then the `## Acceptance criteria` checklist; priority sent with the create |
+| Issue created | description: the task's own Markdown, then the `## Acceptance criteria` checklist; priority sent with the create; brief artifact sent with it |
 | Any update while linked | checklist rewritten **only** when its content differs (questions, answered/unanswered) |
 | Task `pending` / `in_progress` | issue state set to `Todo` / `In Progress` (read back), including reopening a `Done` issue |
-| Completion accepted locally | one evidence-bearing comment, then state `Done` |
+| Completion accepted locally | one evidence-bearing comment (with an evidence artifact), then state `Done` |
 | Completion with an unanswered question | checklist updated, no comment, no close (`completion_unaccepted`) |
 | Plain update, no Hoja metadata | syncs the linked issue; never creates or adopts |
 
@@ -492,6 +492,26 @@ on one. A second read-only check reports team `TREBOL` states as
   issues in the batch.
 - State names are the team's own (`Todo`, `In Progress`). A team without either
   records `skipped`/`state_unavailable` instead of picking an unrelated state.
+
+## Task artifacts (HOJA-1038)
+
+Every write that files a task or rewrites its description also sends a small `html` artifact: a visual brief
+(the task's text, its parent when it is a sub-issue, and its acceptance checklist, ticked once answered), built by
+`buildTaskArtifact` in `.pi/lib/claw/hoja.ts` from data the caller already holds. The completion comment also sends
+an evidence page (`buildCompletionArtifact`): each question with its answer and evidence. The comment body and the
+description text are unchanged; the artifact is additional.
+
+- Every description rewrite sends the artifact again, rebuilt from the current task, because the server drops its
+  line on a description-only update. The brief refreshes only when the description is rewritten.
+- The server prepends one Markdown line to a description and appends one to a comment body. Read-back comparisons
+  strip that line first (`stripArtifactLine`), so digests, ownership proofs and the description read-back behave as
+  before. Markers stay inside the description and are still found by `findIssueByMarker`.
+- A refusal of the artifact alone (`BAD_USER_INPUT` on field `artifact`, or an older server that rejects the field)
+  retries the same write once without it and nothing else changes. An older server turns artifacts off for the
+  client instance. Other errors are not retried. The retry's own error is what the caller sees.
+- Not done: the brief is not refreshed when only an answer's evidence changes (the checklist shows ticks, not
+  answers, and the completion comment carries the evidence); the claw runner's own issues are filed with an artifact
+  built from their description, which includes the run marker.
 
 ## Checks
 

@@ -17,7 +17,10 @@
  * Every write is idempotent by construction, and a write whose outcome is unknown is recorded `unconfirmed` and is
  * never repeated blindly — the next attempt reports it instead of writing again.
  */
-import { HojaRequestError, type IssueRef, type IssueView, type Resolved } from "../../.pi/lib/claw/hoja.ts";
+import {
+	buildCompletionArtifact, buildTaskArtifact, HojaRequestError, stripArtifactLine,
+	type HojaArtifact, type IssueRef, type IssueView, type Resolved, type TaskBrief,
+} from "../../.pi/lib/claw/hoja.ts";
 import type { HojaTaskRecord } from "./publish.ts";
 
 /** The section heading this module owns. Text outside the section belongs to humans and is preserved verbatim. */
@@ -55,11 +58,26 @@ export type LifecycleState = {
 export type LifecycleWriter = {
 	resolve(project: string, assignee?: string): Promise<Resolved>;
 	readIssue(issueId: string): Promise<IssueView>;
-	createIssue(r: Resolved, title: string, description: string, state?: string, options?: { parentId?: string }): Promise<IssueRef>;
-	comment(issueId: string, body: string): Promise<void>;
+	createIssue(r: Resolved, title: string, description: string, state?: string, options?: { parentId?: string; brief?: Omit<TaskBrief, "title"> }): Promise<IssueRef>;
+	comment(issueId: string, body: string, artifact?: HojaArtifact): Promise<void>;
 	setState(r: Pick<Resolved, "states" | "teamKey">, issueId: string, state: string): Promise<void>;
-	setDescription(issueId: string, description: string): Promise<void>;
+	setDescription(issueId: string, description: string, artifact: HojaArtifact): Promise<void>;
 };
+
+/** The brief shown at the top of a task's issue, rebuilt from the task's current facts. */
+export function taskArtifact(facts: TaskFacts, parentIdentifier?: string): HojaArtifact {
+	return buildTaskArtifact({
+		title: facts.subject,
+		...(facts.description ? { description: facts.description } : {}),
+		questions: facts.questions,
+		...(parentIdentifier ? { parentIdentifier } : {}),
+	});
+}
+
+/** The evidence page posted beside the completion comment: every question with its answer and evidence. */
+export function completionArtifact(facts: TaskFacts): HojaArtifact {
+	return buildCompletionArtifact({ title: facts.subject, questions: facts.questions });
+}
 
 /** A read-only client (or a test double) has no lifecycle surface; publication then links and stops. */
 export function lifecycleWriterOf(writer: unknown): LifecycleWriter | undefined {
@@ -235,9 +253,10 @@ export function completionComment(facts: TaskFacts): string {
 	return lines.join("\n");
 }
 
-/** Content digest of a comment body, insensitive to line endings and surrounding whitespace a server may normalise. */
+/** Content digest of a comment body or description, insensitive to line endings, surrounding whitespace a server may
+ *  normalise, and the artifact line the server adds (leading on a description, trailing on a comment). */
 export function commentDigest(body: string): string {
-	const canonical = String(body ?? "").replace(/\r\n/g, "\n").split("\n").map((line) => line.trimEnd()).join("\n").trim();
+	const canonical = stripArtifactLine(String(body ?? "")).replace(/\r\n/g, "\n").split("\n").map((line) => line.trimEnd()).join("\n").trim();
 	let hash = 0x811c9dc5;
 	for (const char of canonical) {
 		hash ^= char.codePointAt(0) ?? 0;
@@ -336,7 +355,10 @@ export async function syncTask(args: SyncArgs): Promise<SyncResult> {
 		if (!active()) return { record, stopped: true, writes };
 		let child: IssueRef;
 		try {
-			child = await writer.createIssue(resolved, facts.subject, subissueDescription(facts), stateFor(facts), { parentId: view.id });
+			child = await writer.createIssue(resolved, facts.subject, subissueDescription(facts), stateFor(facts), {
+				parentId: view.id,
+				brief: { ...(facts.description ? { description: facts.description } : {}), questions: facts.questions, parentIdentifier: view.identifier },
+			});
 		} catch (failure) {
 			// An ambiguous sub-issue is never repeated: a second one would be a duplicate of the session's own work.
 			if (failure instanceof HojaRequestError && failure.ambiguous) {
@@ -374,11 +396,14 @@ export async function syncTask(args: SyncArgs): Promise<SyncResult> {
 	//    character outside it — the human description — is unchanged.
 	const section = managedSection(facts);
 	let changed = false;
-	const desired = mergeManagedDescription(view.description, section, args.marker);
-	if (desired !== view.description) {
+	// The server's artifact line is not part of the description this module owns: it is stripped before the merge and
+	// before the read-back proof, and the brief is sent again with every rewrite (a description-only update drops it).
+	const liveText = stripArtifactLine(view.description);
+	const desired = mergeManagedDescription(liveText, section, args.marker);
+	if (desired !== liveText) {
 		if (!active()) return { record, stopped: true, writes };
 		try {
-			await writer.setDescription(view.id, desired);
+			await writer.setDescription(view.id, desired, taskArtifact(facts, record.parentIdentifier));
 		} catch (failure) {
 			return fail(failure instanceof HojaRequestError && failure.ambiguous ? "description_ambiguous" : "description_failed");
 		}
@@ -392,7 +417,7 @@ export async function syncTask(args: SyncArgs): Promise<SyncResult> {
 		}
 		// Exact equality is the proof: `desired` was built from the live description by replacing only the block, so
 		// a server that normalizes the human text, drops it or ignores the write fails closed here.
-		if (check.description !== desired || !check.description.includes(section)) return fail("description_unverified");
+		if (stripArtifactLine(check.description) !== desired || !check.description.includes(section)) return fail("description_unverified");
 		view = check;
 		changed = true;
 	}
@@ -473,7 +498,7 @@ export async function syncTask(args: SyncArgs): Promise<SyncResult> {
 		save({ ...lifecycle, comment: "pending", commentMarker, commentDigest: digest });
 		if (!active()) return { record, stopped: true, writes };
 		try {
-			await writer.comment(view.id, body);
+			await writer.comment(view.id, body, completionArtifact(facts));
 		} catch (failure) {
 			// Ambiguous means the comment may exist: record it and never write another one for this revision.
 			if (failure instanceof HojaRequestError && failure.ambiguous) {

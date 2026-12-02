@@ -1,9 +1,13 @@
 import { describe as group, expect, it } from "vitest";
-import { HojaClient, HojaProjectError, HojaRequestError, type IssueView } from "../../lib/claw/hoja.ts";
 import {
-	HOJA_TASK_ENTRY, publicationNote, publishBatch, replayHojaRecords, taskMarker,
+	buildCompletionArtifact, buildTaskArtifact, HojaArtifactRefusal, HojaClient, HojaProjectError, HojaRequestError,
+	stripArtifactLine, type IssueView,
+} from "../../lib/claw/hoja.ts";
+import {
+	HOJA_TASK_ENTRY, publicationNote, publishBatch, readbackMismatch, replayHojaRecords, taskMarker,
 	type HojaRecords, type HojaTaskRecord, type HojaWriter,
 } from "../../../extensions/hoja-mode/publish.ts";
+import { commentDigest, syncTask, taskFacts } from "../../../extensions/hoja-mode/lifecycle.ts";
 import { HOJA_RULE, registerHojaMode } from "../../../extensions/hoja-mode/extension.ts";
 
 const SESSION = "session-abc";
@@ -667,5 +671,244 @@ group("project resolution", () => {
 		const note = publicationNote(outcome) ?? "";
 		expect(note).toContain("no Hoja project is configured");
 		expect(note).toContain(".pi/config/hoja.json");
+	});
+});
+
+group("task artifacts (HOJ-1038)", () => {
+	const SERVER_LINE = "[Ship it](/workspace/artifacts/art_1-abc?v=1)";
+	const RESOLVED = {
+		teamId: "t", teamKey: "TREBOL", projectId: "p", project: "Trebol", assigneeId: "a", assignee: "Luis",
+		states: { "in progress": "s1", todo: "s2", done: "s3" },
+	} as any;
+	/** Scripted GraphQL replies; every request body is recorded so a test can read exactly what was sent. */
+	const scripted = (...replies: unknown[]) => {
+		const requests: { query: string; variables: any }[] = [];
+		const client = new HojaClient({
+			url: "https://hoja.test/graphql", token: "t",
+			fetch: async (_url, init) => {
+				requests.push(JSON.parse(init.body));
+				const reply = replies.shift();
+				if (reply === undefined) throw new Error("unexpected extra request");
+				return { status: 200, text: async () => JSON.stringify(reply) };
+			},
+		});
+		return { client, requests };
+	};
+	const created = { data: { taskCreate: { success: true, task: { id: "i1", identifier: "TREBOL-1" } } } };
+	const artifactRefused = { errors: [{ message: 'Variable "$input" got invalid value', extensions: { code: "BAD_USER_INPUT", field: "artifact" } }] };
+	const oldServer = { errors: [{ message: 'Variable "$input" got invalid value; Field "artifact" is not defined by type "TaskCreateInput".' }] };
+	const bytes = (text: string) => new TextEncoder().encode(text).length;
+
+	it("sends an html artifact with the task and leaves the description exactly as before", async () => {
+		const { client, requests } = scripted(created);
+		await client.createIssue(RESOLVED, "Ship board", "Body text", "In Progress", {
+			brief: { description: "Body text", questions: [{ text: "Tests pass" }], parentIdentifier: "TREBOL-0" },
+		});
+		const input = requests[0].variables.input;
+		expect(input.description).toBe("Body text");
+		expect(input.artifact).toMatchObject({ title: "Ship board", kind: "html" });
+		expect(input.artifact.content).toContain("Tests pass");
+		expect(input.artifact.content).toContain("Sub-task of TREBOL-0");
+		expect(input.artifact).not.toHaveProperty("height");
+	});
+
+	it("escapes hostile task text and never emits a script, a remote resource or a URL attribute", () => {
+		const hostile = buildTaskArtifact({
+			title: '<script>alert("x")</script>',
+			description: '<img src="https://evil.example/a.png" onerror="alert(1)"> & "quotes" \'single\'',
+			questions: [{ text: '"><script>steal()</script>' }, { text: "<a href='//x.example'>link</a>" }],
+			parentIdentifier: '<b>TREBOL-9</b>',
+		});
+		const html = hostile.content;
+		expect(hostile.title).toBe('<script>alert("x")</script>');
+		expect(html).not.toMatch(/<script/i);
+		expect(html).not.toMatch(/<img|<a\b/i);
+		expect(html).not.toMatch(/(src|href)\s*=\s*["']?(https?:|\/\/)/i);
+		expect(html).toContain("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;");
+		expect(html).toContain("&lt;img src=&quot;https://evil.example/a.png&quot; onerror=&quot;alert(1)&quot;&gt; &amp; &quot;quotes&quot; &#39;single&#39;");
+		expect(html).toContain("&lt;b&gt;TREBOL-9&lt;/b&gt;");
+		expect(html).toContain("<style>");
+	});
+
+	it("renders the acceptance checklist with ticks for answered questions and an 'and N more' line when long", () => {
+		const questions = Array.from({ length: 45 }, (_, i) => ({ text: `Criterion ${i + 1}`, ...(i === 0 ? { answer: "yes" } : {}) }));
+		const html = buildTaskArtifact({ title: "Long", questions }).content;
+		expect(html).toContain("Criterion 1<");
+		expect(html).toContain("&#10003;");
+		expect(html).toContain("and 5 more");
+		expect(html).not.toContain("Criterion 41<");
+		expect(html).toContain("1 of 45 answered");
+	});
+
+	it("keeps every page under the server byte limit even with maximal hostile input", () => {
+		const questions = Array.from({ length: 200 }, () => ({ text: "<&>\"'".repeat(120), answer: "x", evidence: "<".repeat(900) }));
+		const brief = buildTaskArtifact({ title: "\"<".repeat(200), description: "&<>\"'\n\n".repeat(2000), questions });
+		const completion = buildCompletionArtifact({ title: "<".repeat(300), questions });
+		expect(bytes(brief.content)).toBeLessThan(200_000);
+		expect(bytes(completion.content)).toBeLessThan(200_000);
+		expect(brief.title.length).toBeLessThanOrEqual(120);
+		expect(completion.title.length).toBeLessThanOrEqual(120);
+	});
+
+	it("builds a completion evidence page with each answer and its evidence, and no script", () => {
+		const page = buildCompletionArtifact({ title: "Ship", questions: [
+			{ text: "Tests pass", answer: "Yes <all>", evidence: "npm test; .pi/test/x.test.ts#L3" },
+			{ text: "Docs", answer: "" },
+		] });
+		expect(page.content).toContain("1 of 2 acceptance criteria answered.");
+		expect(page.content).toContain("Yes &lt;all&gt;");
+		expect(page.content).toContain("<code>npm test</code> <code>.pi/test/x.test.ts#L3</code>");
+		expect(page.content).toContain("(unanswered)");
+		expect(page.content).not.toMatch(/<script/i);
+	});
+
+	it("retries once without the artifact when the server refuses it, and returns the retry's result", async () => {
+		const { client, requests } = scripted(artifactRefused, created);
+		const issue = await client.createIssue(RESOLVED, "Ship", "Body");
+		expect(issue).toEqual({ id: "i1", identifier: "TREBOL-1" });
+		expect(requests).toHaveLength(2);
+		expect(requests[0].variables.input.artifact).toBeDefined();
+		expect(requests[1].variables.input).not.toHaveProperty("artifact");
+		expect(requests[1].variables.input.description).toBe("Body");
+	});
+
+	it("retries without the artifact on an older server and stops sending artifacts for later calls", async () => {
+		const { client, requests } = scripted(oldServer, created, created);
+		await client.createIssue(RESOLVED, "First", "Body");
+		await client.createIssue(RESOLVED, "Second", "Body");
+		expect(requests).toHaveLength(3);
+		expect(requests[0].variables.input.artifact).toBeDefined();
+		expect(requests[1].variables.input).not.toHaveProperty("artifact");
+		expect(requests[2].variables.input).not.toHaveProperty("artifact");
+	});
+
+	it("does not retry an unrelated error, and surfaces it as before", async () => {
+		const { client, requests } = scripted({ errors: [{ message: "Name must be unique", extensions: { code: "BAD_USER_INPUT", field: "title" } }] });
+		const failure = await client.createIssue(RESOLVED, "Ship", "Body").catch((error) => error);
+		expect(failure).toBeInstanceOf(HojaRequestError);
+		expect(failure).not.toBeInstanceOf(HojaArtifactRefusal);
+		expect(failure.message).toBe("Hoja GraphQL request failed; no result accepted.");
+		expect(requests).toHaveLength(1);
+	});
+
+	it("reports the retry's own error when the retry fails too, and never retries a third time", async () => {
+		const { client, requests } = scripted(artifactRefused, { errors: [{ message: "boom" }] });
+		const failure = await client.createIssue(RESOLVED, "Ship", "Body").catch((error) => error);
+		expect(failure).toBeInstanceOf(HojaRequestError);
+		expect(failure).not.toBeInstanceOf(HojaArtifactRefusal);
+		expect(failure.message).toBe("Hoja GraphQL request failed; no result accepted.");
+		expect(requests).toHaveLength(2);
+		expect(requests[1].variables.input).not.toHaveProperty("artifact");
+	});
+
+	it("re-sends the artifact on every description rewrite, and retries without it on a refusal", async () => {
+		const { client, requests } = scripted({ data: { taskUpdate: { success: true } } }, artifactRefused, { data: { taskUpdate: { success: true } } });
+		await client.setDescription("i1", "Rewritten", buildTaskArtifact({ title: "Ship", questions: [{ text: "Q" }] }));
+		expect(requests[0].variables.input).toMatchObject({ description: "Rewritten", artifact: { kind: "html" } });
+		expect(requests[0].variables.input.artifact.content).toContain("Q");
+		await client.setDescription("i1", "Again", buildTaskArtifact({ title: "Ship" }));
+		expect(requests[2].variables.input).toEqual({ description: "Again" });
+	});
+
+	it("sends the completion artifact with a comment and retries the comment without it on refusal", async () => {
+		const ok = { data: { commentCreate: { success: true } } };
+		const { client, requests } = scripted(artifactRefused, ok, ok);
+		await client.comment("i1", "**Done.**", buildCompletionArtifact({ title: "Ship", questions: [] }));
+		expect(requests).toHaveLength(2);
+		expect(requests[0].variables.input).toMatchObject({ taskId: "i1", body: "**Done.**", artifact: { kind: "html" } });
+		expect(requests[1].variables.input).toEqual({ taskId: "i1", body: "**Done.**" });
+		await client.comment("i1", "**Done.** again");
+		expect(requests[2].variables.input).toEqual({ taskId: "i1", body: "**Done.** again" });
+	});
+
+	it("strips the server's artifact line from a leading description and a trailing comment, and nothing else", () => {
+		expect(stripArtifactLine(`${SERVER_LINE}\n\nHuman text`)).toBe("Human text");
+		expect(stripArtifactLine(`Human text\n\n${SERVER_LINE}`)).toBe("Human text");
+		expect(stripArtifactLine(SERVER_LINE)).toBe("");
+		expect(stripArtifactLine("[docs](https://example.test/a)\n\nHuman text")).toBe("[docs](https://example.test/a)\n\nHuman text");
+		expect(stripArtifactLine("Text that quotes [x](/workspace/artifacts/a) inline")).toBe("Text that quotes [x](/workspace/artifacts/a) inline");
+	});
+
+	it("reads a description back as equal when the server prepends its artifact line", () => {
+		const sent = "Human text\n\n## Acceptance criteria\n\n- [ ] Tests pass";
+		expect(commentDigest(`${SERVER_LINE}\n\n${sent}`)).toBe(commentDigest(sent));
+		const view: IssueView = { id: "i1", identifier: "TREBOL-1", title: "", description: `${SERVER_LINE}\n\n${sent}`, state: "Todo",
+			teamId: "t", projectId: "proj", assigneeId: "a", comments: [] };
+		expect(readbackMismatch(view, { bodyDigest: commentDigest(sent), projectId: "proj" })).toBeUndefined();
+		expect(readbackMismatch({ ...view, description: `${SERVER_LINE}\n\nother` }, { bodyDigest: commentDigest(sent) })).toBe("body_mismatch");
+	});
+
+	it("keeps the marker lookup working: the marker line is still in the description after the server line", () => {
+		const marker = taskMarker(SESSION, "1");
+		const description = `${SERVER_LINE}\n\nBody\n\n<!-- ${marker} -->`;
+		const view: IssueView = { id: "i1", identifier: "TREBOL-1", title: "", description, state: "Todo", teamId: "t", projectId: "p", assigneeId: "a", comments: [] };
+		expect(readbackMismatch(view, { marker })).toBeUndefined();
+		expect(description.includes(marker)).toBe(true);
+	});
+});
+
+group("lifecycle writes with a simulated server line (HOJ-1038)", () => {
+	const SERVER_LINE = "[Evidence](/workspace/artifacts/ev_2?v=3)";
+	/** A board that behaves like the server: a description write stores the artifact line first, a comment stores it last. */
+	function serverFake(issue: Record<string, any>) {
+		const calls = { descriptions: [] as { description: string; artifact: any }[], comments: [] as { body: string; artifact: any }[] };
+		const resolved = { teamId: "team", teamKey: "TREBOL", projectId: "proj", project: "Trebol", assigneeId: "me", assignee: "Luis",
+			states: { todo: "state-todo", "in progress": "state-active", done: "state-done" } };
+		const writer = {
+			async resolve() { return resolved as any; },
+			async readIssue() { return { ...issue, comments: [...issue.comments] } as IssueView; },
+			async createIssue() { throw new Error("not used"); },
+			async comment(_id: string, body: string, artifact?: any) {
+				calls.comments.push({ body, artifact });
+				issue.comments.push(`${body}\n\n${SERVER_LINE}`);
+			},
+			async setState(_r: unknown, _id: string, state: string) { issue.state = state; },
+			async setDescription(_id: string, description: string, artifact: any) {
+				calls.descriptions.push({ description, artifact });
+				issue.description = `${SERVER_LINE}\n\n${description}`;
+			},
+		};
+		return { writer, calls, issue };
+	}
+	const record = { taskId: "1", state: "linked", at: "t", issueId: "i1", identifier: "TREBOL-1", project: "Trebol", origin: "created", lifecycle: { scope: "owned" } } as any;
+	const sync = (writer: any, facts: any, rec = record) => syncTask({
+		writer, record: rec, facts, marker: taskMarker(SESSION, "1"), sessionKey: SESSION, project: "Trebol",
+		active: () => true, journal: () => {}, at: () => "t",
+	});
+
+	it("rewrites the checklist once with the artifact, then proves the read-back through the server line", async () => {
+		const server = serverFake({ id: "i1", identifier: "TREBOL-1", title: "Ship", description: "Human text", state: "Todo",
+			teamId: "team", projectId: "proj", assigneeId: "me", comments: [] });
+		const facts = taskFacts({ id: "1", subject: "Ship", status: "pending", description: "Human text", questions: [{ id: "q1", text: "Tests pass" }] });
+		const first = await sync(server.writer, facts);
+		expect(first.error).toBeUndefined();
+		expect(server.calls.descriptions).toHaveLength(1);
+		expect(server.calls.descriptions[0].description).toBe("Human text\n\n## Acceptance criteria\n\n- [ ] Tests pass");
+		expect(server.calls.descriptions[0].artifact).toMatchObject({ title: "Ship", kind: "html" });
+		expect(server.calls.descriptions[0].artifact.content).toContain("Tests pass");
+
+		// The stored text now starts with the server line. A second pass must see the same checklist and write nothing.
+		const second = await sync(server.writer, facts, first.record);
+		expect(second.error).toBeUndefined();
+		expect(second.writes).toBe(0);
+		expect(server.calls.descriptions).toHaveLength(1);
+	});
+
+	it("posts the completion once with its evidence artifact, and never again when the server line trails the body", async () => {
+		const server = serverFake({ id: "i1", identifier: "TREBOL-1", title: "Ship", description: "Human text\n\n## Acceptance criteria\n\n- [x] Tests pass", state: "Todo",
+			teamId: "team", projectId: "proj", assigneeId: "me", comments: [] });
+		const facts = taskFacts({ id: "1", subject: "Ship", status: "completed", description: "Human text",
+			questions: [{ id: "q1", text: "Tests pass", answer: "yes", evidence: "npm test" }] });
+		const first = await sync(server.writer, facts);
+		expect(first.error).toBeUndefined();
+		expect(server.calls.comments).toHaveLength(1);
+		expect(server.calls.comments[0].artifact).toMatchObject({ title: "Evidence: Ship", kind: "html" });
+		expect(server.calls.comments[0].artifact.content).toContain("<code>npm test</code>");
+		expect(server.issue.state).toBe("Done");
+
+		const again = await sync(server.writer, facts, first.record);
+		expect(again.error).toBeUndefined();
+		expect(server.calls.comments).toHaveLength(1);
+		expect(commentDigest(server.issue.comments[0])).toBe(commentDigest(server.calls.comments[0].body));
 	});
 });
