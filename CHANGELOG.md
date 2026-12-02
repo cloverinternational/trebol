@@ -4,6 +4,20 @@ Release metadata is kept in `package.json`, `update-manifest.json`, and this fil
 
 ## [Unreleased]
 
+### Added
+
+- Filed Hoja tasks and completion comments send a visual artifact (HOJA-1038, #488). Every create, description
+  rewrite and completion comment carries one, and an artifact-only refusal retries that write once without it.
+  Comment bodies and description text are unchanged.
+
+### Changed
+
+- The Hoja artifacts are briefs, not HTML pages (HOJA-1038). `buildTaskArtifact` and `buildCompletionArtifact`
+  (`.pi/lib/claw/hoja.ts`) send `kind: "component"` artifacts whose content is a structured brief the app renders
+  natively: a one-sentence goal, the task's text, its parent when it is a sub-issue, and its acceptance checklist.
+  The completion brief adds each answer with its evidence. The brief is kept at or under 24,000 bytes by shortening
+  its longest text. The artifact title is cut to 80 characters.
+
 ## [0.11.2] - 2026-12-01
 
 ### Fixed

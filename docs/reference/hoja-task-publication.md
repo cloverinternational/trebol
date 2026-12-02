@@ -495,11 +495,21 @@ on one. A second read-only check reports team `TREBOL` states as
 
 ## Task artifacts (HOJA-1038)
 
-Every write that files a task or rewrites its description also sends a small `html` artifact: a visual brief
-(the task's text, its parent when it is a sub-issue, and its acceptance checklist, ticked once answered), built by
-`buildTaskArtifact` in `.pi/lib/claw/hoja.ts` from data the caller already holds. The completion comment also sends
-an evidence page (`buildCompletionArtifact`): each question with its answer and evidence. The comment body and the
-description text are unchanged; the artifact is additional.
+Every write that files a task or rewrites its description also sends a brief artifact: `{ title, kind: "component",
+content }`, where `content` is the JSON of a brief the server renders natively (`kind: "brief"`, a one-sentence
+`goal`, and up to 12 `blocks`). `buildTaskArtifact` in `.pi/lib/claw/hoja.ts` builds it from data the caller already
+holds: the goal is the first sentence of the description (plain text), then a `facts` block for the parent when the
+task is a sub-issue, a `text` block with the rest of the description, and `checklist` blocks for the acceptance
+questions, ticked once answered. The artifact title is the task title cut to 80 characters.
+
+The completion comment also sends an evidence brief (`buildCompletionArtifact`, titled `Evidence: <task title>`): a
+goal counting the answered criteria, a checklist, and one `text` block per answered question with its answer and its
+evidence references in backticks. The comment body and the description text are unchanged; the artifact is additional.
+
+Limits enforced by `fitBriefContent`: the whole `content` is at most 24,000 bytes (the server refuses above 24,576).
+When it is larger, the longest `text` block is halved, repeatedly, keeping its "and N more characters" line accurate;
+only when no text is left are checklist labels shortened. A completion checklist takes at most 6 blocks, so answers
+keep room; more answers end with an "and N more answers" note. No brief contains an empty string or an empty block.
 
 - Every description rewrite sends the artifact again, rebuilt from the current task, because the server drops its
   line on a description-only update. The brief refreshes only when the description is rewritten.
