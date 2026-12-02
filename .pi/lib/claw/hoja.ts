@@ -58,9 +58,161 @@ export class HojaRequestError extends Error {
 	readonly ambiguous: boolean;
 	constructor(message: string, ambiguous = false) { super(message); this.ambiguous = ambiguous; }
 }
+/** The server refused only the artifact, so nothing was written (a definitive refusal, never ambiguous).
+ *  `rejected`: BAD_USER_INPUT on field `artifact`. `unsupported`: an older server that does not know the field. */
+export class HojaArtifactRefusal extends HojaRequestError {
+	readonly reason: "rejected" | "unsupported";
+	constructor(reason: "rejected" | "unsupported") {
+		super(reason === "rejected" ? "Hoja refused the task artifact; retrying without it." : "Hoja does not accept task artifacts; sending without them.");
+		this.reason = reason;
+	}
+}
 /** The named project (or its team) could not be resolved. Distinct from an assignee problem so a caller can fall
  *  back to another configured project name without masking a real membership error. */
 export class HojaProjectError extends Error {}
+
+/* ---- Artifacts: the visual brief shown at the top of a task, and the evidence page on a completion comment. ----
+ * Pure functions, no I/O. Every piece of user text is HTML-escaped; the page has no script, no external resource
+ * and no URL in an attribute, so the server's content rules hold by construction. */
+
+/** Shape the server accepts beside a task's text or a comment's body (`kind` is always `html` here). */
+export type HojaArtifact = { title: string; kind: "html"; content: string; height?: number };
+/** One acceptance question as this client knows it. Nothing else is read from the task. */
+export type BriefQuestion = { text: string; answer?: string; evidence?: string };
+/** What a task brief is built from; each field is something the caller already holds. */
+export type TaskBrief = { title: string; description?: string; questions?: BriefQuestion[]; parentIdentifier?: string };
+
+export const ARTIFACT_TITLE_MAX = 120;
+/** Server limit is 200,000 bytes. The caps below keep every page far under it even when every character is escaped. */
+export const ARTIFACT_CONTENT_MAX_BYTES = 200_000;
+const DESCRIPTION_MAX_CHARS = 4_000;
+const QUESTION_MAX_CHARS = 300;
+const MAX_QUESTIONS = 40;
+const ANSWER_MAX_CHARS = 1_500;
+const EVIDENCE_MAX_CHARS = 500;
+const MAX_ANSWERED_ITEMS = 40;
+
+export function escapeHtml(value: string): string {
+	return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+/** One line, trimmed, capped. Used for titles and list labels. */
+const oneLine = (value: unknown, max: number): string => {
+	const text = String(value ?? "").replace(/\s*\r?\n\s*/g, " ").replace(/\s+/g, " ").trim();
+	return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+};
+/** Text cut to `max` characters, with the count of characters left out (0 when nothing was cut). */
+const clip = (value: string, max: number): { text: string; hidden: number } =>
+	value.length > max ? { text: value.slice(0, max), hidden: value.length - max } : { text: value, hidden: 0 };
+/** Paragraphs split on blank lines; single line breaks kept. Escaped, and cut with a visible count. */
+function paragraphsHtml(text: string, max: number): string {
+	const { text: shown, hidden } = clip(String(text ?? "").replace(/\r\n?/g, "\n").trim(), max);
+	const body = shown.split(/\n{2,}/).map((paragraph) => paragraph.trim()).filter(Boolean)
+		.map((paragraph) => `<p>${escapeHtml(paragraph).replace(/\n/g, "<br>")}</p>`).join("");
+	return hidden ? `${body}<p class="more">and ${hidden} more characters</p>` : body;
+}
+/** Evidence references as inline code, one span per `;`-separated reference (as the completion comment does). */
+function evidenceHtml(evidence: string): string {
+	const refs = evidence.split(";").map((ref) => oneLine(ref, EVIDENCE_MAX_CHARS)).filter(Boolean);
+	return refs.map((ref) => `<code>${escapeHtml(ref)}</code>`).join(" ");
+}
+const PAGE_STYLE = [
+	":root { color-scheme: light dark; }",
+	"html, body { margin: 0; padding: 0; background: transparent; color: inherit; }",
+	"body { font: 15px/1.5 system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif; padding: 12px 14px; max-width: 100%; overflow-x: hidden; overflow-wrap: anywhere; }",
+	"h1 { font-size: 17px; line-height: 1.3; font-weight: 650; margin: 0 0 6px; }",
+	"h2 { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.75; margin: 14px 0 6px; }",
+	"p { margin: 0 0 8px; }",
+	".meta, .more, .summary { font-size: 13px; opacity: 0.75; margin: 0 0 8px; }",
+	".card { border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 8px; padding: 10px 12px; }",
+	"ul, ol { margin: 0; padding: 0; list-style: none; }",
+	".checklist li { display: flex; gap: 8px; align-items: flex-start; padding: 3px 0; }",
+	".checklist .mark { flex: none; min-width: 1em; text-align: center; }",
+	".checklist .open { opacity: 0.8; }",
+	"ol.answers { list-style: decimal; padding-left: 1.4em; }",
+	"ol.answers li { margin: 0 0 12px; }",
+	".answer { margin-top: 2px; }",
+	".evidence { font-size: 13px; opacity: 0.8; margin-top: 4px; }",
+	"code { font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 4px; padding: 0 4px; white-space: pre-wrap; overflow-wrap: anywhere; }",
+].join("\n");
+function pageHtml(title: string, body: string): string {
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title><style>${PAGE_STYLE}</style></head><body>${body}</body></html>`;
+}
+/** The acceptance checklist: ticked once answered, unticked otherwise. Long lists end with a visible count. */
+function checklistHtml(questions: BriefQuestion[]): string {
+	const shown = questions.slice(0, MAX_QUESTIONS);
+	const items = shown.map((question) => {
+		const done = !!String(question.answer ?? "").trim();
+		const label = oneLine(question.text, QUESTION_MAX_CHARS) || "(untitled criterion)";
+		return `<li class="${done ? "done" : "open"}"><span class="mark" aria-hidden="true">${done ? "&#10003;" : "&#9675;"}</span><span>${escapeHtml(label)}</span></li>`;
+	}).join("");
+	const hidden = questions.length - shown.length;
+	return `<ul class="checklist">${items}</ul>${hidden > 0 ? `<p class="more">and ${hidden} more</p>` : ""}`;
+}
+
+/** The brief a task is filed with: its text, its parent when it is a sub-issue, and its acceptance checklist. */
+export function buildTaskArtifact(brief: TaskBrief): HojaArtifact {
+	const title = oneLine(brief.title, ARTIFACT_TITLE_MAX) || "Task";
+	const parts: string[] = [`<h1>${escapeHtml(title)}</h1>`];
+	if (brief.parentIdentifier) parts.push(`<p class="meta">Sub-task of ${escapeHtml(oneLine(brief.parentIdentifier, 64))}</p>`);
+	if (String(brief.description ?? "").trim()) parts.push(`<div class="card">${paragraphsHtml(String(brief.description), DESCRIPTION_MAX_CHARS)}</div>`);
+	const questions = brief.questions ?? [];
+	if (questions.length) {
+		const answered = questions.filter((question) => String(question.answer ?? "").trim()).length;
+		parts.push(`<h2>Acceptance criteria (${answered} of ${questions.length} answered)</h2>${checklistHtml(questions)}`);
+	}
+	return { title, kind: "html", content: pageHtml(title, parts.join("")) };
+}
+
+/** The evidence page a completed task posts beside its completion comment: each acceptance question with its answer
+ *  and evidence, in order. Same facts as the comment body; the comment itself is unchanged. */
+export function buildCompletionArtifact(input: { title: string; questions: BriefQuestion[] }): HojaArtifact {
+	const title = oneLine(`Evidence: ${input.title || "task"}`, ARTIFACT_TITLE_MAX);
+	const questions = input.questions;
+	const answered = questions.filter((question) => String(question.answer ?? "").trim()).length;
+	const summary = questions.length
+		? `${answered} of ${questions.length} acceptance criteria answered.`
+		: "No acceptance criteria.";
+	const shown = questions.slice(0, MAX_ANSWERED_ITEMS);
+	const items = shown.map((question) => {
+		const answer = clip(String(question.answer ?? "").replace(/\r\n?/g, "\n").trim(), ANSWER_MAX_CHARS);
+		const answerHtml = answer.text
+			? `<div class="answer">${escapeHtml(answer.text).replace(/\n/g, "<br>")}${answer.hidden ? `<div class="more">and ${answer.hidden} more characters</div>` : ""}</div>`
+			: `<div class="answer"><em>(unanswered)</em></div>`;
+		const evidence = String(question.evidence ?? "").trim();
+		const evidenceHtmlText = evidence ? `<div class="evidence">Evidence: ${evidenceHtml(evidence)}</div>` : "";
+		return `<li><strong>${escapeHtml(oneLine(question.text, QUESTION_MAX_CHARS) || "(untitled criterion)")}</strong>${answerHtml}${evidenceHtmlText}</li>`;
+	}).join("");
+	const hidden = questions.length - shown.length;
+	const body = `<h1>${escapeHtml(title)}</h1><p class="summary">${escapeHtml(summary)}</p>`
+		+ (items ? `<ol class="answers">${items}</ol>` : "")
+		+ (hidden > 0 ? `<p class="more">and ${hidden} more</p>` : "");
+	return { title, kind: "html", content: pageHtml(title, body) };
+}
+
+/** The line the server adds beside a description (leading) or a comment body (trailing):
+ *  `[Title](/workspace/artifacts/<id>)` with an optional `?v=<digits>`, always as a whole line. */
+const ARTIFACT_LINK = String.raw`\[[^\]\r\n]{0,200}\]\(/workspace/artifacts/[A-Za-z0-9_-]{1,64}(?:\?v=\d+)?\)`;
+const LEADING_ARTIFACT_LINE = new RegExp(`^${ARTIFACT_LINK}(?:\\r?\\n\\r?\\n|\\s*$)`);
+const TRAILING_ARTIFACT_LINE = new RegExp(`\\r?\\n\\r?\\n${ARTIFACT_LINK}\\s*$`);
+/** Removes the artifact line the server added, with the blank line after it (leading, on a description) or before
+ *  it (trailing, on a comment body). Anything else is returned untouched, so a human link is never removed. */
+export function stripArtifactLine(text: string): string {
+	const value = String(text ?? "");
+	return value.replace(LEADING_ARTIFACT_LINE, "").replace(TRAILING_ARTIFACT_LINE, "");
+}
+
+/** Which refusal, if any, a GraphQL error list is. Classified from the server's code, field and message here, and
+ *  never echoed. */
+const ARTIFACT_INPUT_TYPES = /\b(TaskCreateInput|TaskUpdateInput|CommentCreateInput)\b/;
+function artifactRefusalOf(errors: unknown[]): "rejected" | "unsupported" | undefined {
+	for (const error of errors) {
+		if (!error || typeof error !== "object") continue;
+		const { message, extensions } = error as { message?: unknown; extensions?: { code?: unknown; field?: unknown } };
+		if (extensions?.code === "BAD_USER_INPUT" && extensions.field === "artifact") return "rejected";
+		if (typeof message === "string" && /\bartifact\b/i.test(message) && ARTIFACT_INPUT_TYPES.test(message)) return "unsupported";
+	}
+	return undefined;
+}
 export type Resolved = {
 	teamId: string; teamKey: string; projectId: string; project: string; assigneeId: string; assignee: string;
 	states: Record<string, string>;
@@ -87,6 +239,8 @@ export class HojaClient {
 	private readonly token: string;
 	private readonly fetchImpl: FetchLike;
 	private readonly timeoutMs: number;
+	/** Set when the server does not know the `artifact` field at all. Artifacts then stop for this client instance. */
+	private artifactsUnsupported = false;
 	constructor(options: { url?: string; token?: string; fetch?: FetchLike; timeoutMs?: number } = {}) {
 		this.url = options.url ?? resolveHojaUrl(process.env);
 		this.token = options.token ?? resolveHojaToken(process.env);
@@ -126,6 +280,9 @@ export class HojaClient {
 				if (res.status !== 200) throw new HojaRequestError(`Hoja HTTP ${Number(res.status)}`, true);
 				const body = await res.text();
 				const parsed = JSON.parse(body);
+				// A refused artifact commits nothing, so it is classified before the ambiguous-with-data case below.
+				const refusal = parsed.errors?.length ? artifactRefusalOf(parsed.errors) : undefined;
+				if (refusal) throw new HojaArtifactRefusal(refusal);
 				if (parsed.errors?.length && !parsed.data) throw new HojaRequestError("Hoja GraphQL request failed; no result accepted.");
 				if (parsed.errors?.length) throw new HojaRequestError("Hoja GraphQL returned errors with data; outcome unknown.", true);
 				if (!parsed.data || typeof parsed.data !== "object") throw new HojaRequestError("Hoja returned no valid data.", true);
@@ -183,15 +340,32 @@ export class HojaClient {
 		return id;
 	}
 
-	async createIssue(r: Resolved, title: string, description: string, state = "In Progress", options: { parentId?: string; priority?: number } = {}): Promise<IssueRef> {
-		const d = await this.gql<any>(`mutation($input: TaskCreateInput!) { taskCreate(input: $input) { success task { id identifier } } }`, {
-			input: {
-				title: title.slice(0, 250), description, teamId: r.teamId, projectId: r.projectId, assigneeId: r.assigneeId, stateId: this.stateId(r, state),
-				// Only send a parent that an existing issue provided; a caller can never guess an id.
-				...(options.parentId ? { parentId: options.parentId } : {}),
-				...(Number.isInteger(options.priority) && options.priority! >= 0 && options.priority! <= 4 ? { priority: options.priority } : {}),
-			},
-		});
+	/** Sends a write with its artifact. If the server refuses only the artifact, the same write is retried once without
+	 *  it (nothing was written by the refused attempt). An older server that does not know the field turns artifacts
+	 *  off for this client. Any other error propagates unchanged, and the retry's own error is never replaced. */
+	private async withArtifact<T>(artifact: HojaArtifact | undefined, send: (sent: HojaArtifact | undefined) => Promise<T>): Promise<T> {
+		if (!artifact || this.artifactsUnsupported) return send(undefined);
+		try {
+			return await send(artifact);
+		} catch (error) {
+			if (!(error instanceof HojaArtifactRefusal)) throw error;
+			if (error.reason === "unsupported") this.artifactsUnsupported = true;
+			return send(undefined);
+		}
+	}
+
+	async createIssue(r: Resolved, title: string, description: string, state = "In Progress", options: { parentId?: string; priority?: number; brief?: Omit<TaskBrief, "title"> } = {}): Promise<IssueRef> {
+		// A caller's brief carries the human text and checklist; without one the artifact shows the description as sent.
+		const artifact = buildTaskArtifact(options.brief ? { title, ...options.brief } : { title, description });
+		const base = {
+			title: title.slice(0, 250), description, teamId: r.teamId, projectId: r.projectId, assigneeId: r.assigneeId, stateId: this.stateId(r, state),
+			// Only send a parent that an existing issue provided; a caller can never guess an id.
+			...(options.parentId ? { parentId: options.parentId } : {}),
+			...(Number.isInteger(options.priority) && options.priority! >= 0 && options.priority! <= 4 ? { priority: options.priority } : {}),
+		};
+		const d = await this.withArtifact(artifact, (sent) => this.gql<any>(`mutation($input: TaskCreateInput!) { taskCreate(input: $input) { success task { id identifier } } }`, {
+			input: sent ? { ...base, artifact: sent } : base,
+		}));
 		if (!d.taskCreate?.success || !d.taskCreate.task) throw new Error("Hoja taskCreate did not succeed");
 		return d.taskCreate.task;
 	}
@@ -235,13 +409,19 @@ export class HojaClient {
 		return (d.tasks?.nodes ?? []).map((n: any) => ({ id: n.id, identifier: n.identifier, description: n.description ?? "" }));
 	}
 
-	async comment(issueId: string, body: string): Promise<void> {
-		const d = await this.gql<any>(`mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success } }`, { input: { taskId: issueId, body: body.slice(0, 20_000) } });
+	/** Posts a comment. An `artifact` is appended by the server after the body; the body itself is sent unchanged. */
+	async comment(issueId: string, body: string, artifact?: HojaArtifact): Promise<void> {
+		const input = { taskId: issueId, body: body.slice(0, 20_000) };
+		const d = await this.withArtifact(artifact, (sent) => this.gql<any>(`mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success } }`, {
+			input: sent ? { ...input, artifact: sent } : input,
+		}));
 		if (!d.commentCreate?.success) throw new Error("Hoja commentCreate did not succeed");
 	}
 
-	private async updateIssue(issueId: string, input: Record<string, unknown>): Promise<void> {
-		const d = await this.gql<any>(`mutation($id: String!, $input: TaskUpdateInput!) { taskUpdate(id: $id, input: $input) { success } }`, { id: issueId, input });
+	private async updateIssue(issueId: string, input: Record<string, unknown>, artifact?: HojaArtifact): Promise<void> {
+		const d = await this.withArtifact(artifact, (sent) => this.gql<any>(`mutation($id: String!, $input: TaskUpdateInput!) { taskUpdate(id: $id, input: $input) { success } }`, {
+			id: issueId, input: sent ? { ...input, artifact: sent } : input,
+		}));
 		if (!d.taskUpdate?.success) throw new Error("Hoja taskUpdate did not succeed");
 	}
 
@@ -249,8 +429,10 @@ export class HojaClient {
 		await this.updateIssue(issueId, { stateId: this.stateId(r as Resolved, state) });
 	}
 
-	/** Writes the whole description. Callers merge the managed block themselves, so human text is never dropped. */
-	async setDescription(issueId: string, description: string): Promise<void> {
-		await this.updateIssue(issueId, { description });
+	/** Writes the whole description. Callers merge the managed block themselves, so human text is never dropped.
+	 *  The server drops the artifact line on a description-only update, so the artifact is sent again with every
+	 *  rewrite, rebuilt from the current task. */
+	async setDescription(issueId: string, description: string, artifact: HojaArtifact): Promise<void> {
+		await this.updateIssue(issueId, { description }, artifact);
 	}
 }
