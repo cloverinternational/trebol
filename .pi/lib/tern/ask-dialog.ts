@@ -9,6 +9,7 @@ import {
 	type RemoteAskResponse,
 } from "../../../extensions/ask-user/src/remote-ask.ts";
 import type { TspNode } from "./tsp.ts";
+import { DraftEditor, type HostEdit } from "./draft-edit.ts";
 
 export interface AskEventBus {
 	emit(channel: string, data: unknown): void;
@@ -25,6 +26,10 @@ export const ASK_BACK_ID = "ask-back";
 export const ASK_NEXT_ID = "ask-next";
 export const ASK_EDITOR_SAVE_ID = "ask-editor-save";
 export const ASK_EDITOR_CLOSE_ID = "ask-editor-close";
+// The freeform answer is a real Tern field. The caret, the IME composition and the phone's on-screen
+// keyboard all hang off the `focus`ed `editor`, so the dock draws one and the bridge points `focus` here;
+// a text row could be read but never typed into on a touch device.
+export const ASK_EDITOR_ID = "ask-editor";
 // Tab strip: `ask-tab-<question index>` per question, and `ask-tab-submit` for the review tab.
 const TAB_PREFIX = "ask-tab-";
 export const ASK_SUBMIT_TAB_ID = "ask-tab-submit";
@@ -42,6 +47,7 @@ const HINT_KEYS: Array<{ keys: string[]; label: string }> = [
 const CUSTOM_OPTION_VALUE = "__custom__";
 const CUSTOM_OPTION_LABEL = "Type something";
 const FREEFORM_ONLY_LABEL = "Type your answer";
+const ASK_EDITOR_PLACEHOLDER = "Type your answer";
 const EDITOR_HINT = "type your answer · enter save · esc close editor (draft kept)";
 
 type QuestionType = "single" | "multi" | "preview";
@@ -70,9 +76,10 @@ interface PendingFlow {
 	questions: DialogQuestion[];
 	requestId?: string;
 	selected: Map<string, Set<string>>;
-	// Saved freeform answers by question id, and the in-progress editor text (kept when the editor closes).
+	// Saved freeform answers by question id, and the open editor's field, kept (with its caret, selection and
+	// undo history) when the editor closes so reopening an answer resumes where it was left.
 	custom: Map<string, string>;
-	drafts: Map<string, string>;
+	fields: Map<string, DraftEditor>;
 	editing: boolean;
 	tab: number;
 	title?: string;
@@ -119,7 +126,7 @@ export class TernAskDialog {
 		if (editing) {
 			const question = editing.questions[editing.tab];
 			if (!question) return;
-			editing.drafts.set(question.id, (editing.drafts.get(question.id) ?? "") + text);
+			this.#field(editing, question).insert(text);
 			editing.error = undefined;
 			this.#onChange();
 			return;
@@ -132,8 +139,31 @@ export class TernAskDialog {
 		const editing = this.#editingFlow();
 		const question = editing?.questions[editing.tab];
 		if (!editing || !question) return;
-		editing.drafts.set(question.id, [...(editing.drafts.get(question.id) ?? "")].slice(0, -1).join(""));
+		this.#field(editing, question).backspace();
 		this.#onChange();
+	}
+
+	// Tern's native `edit` on the freeform field: a tap placing the caret, a dragged selection replaced by
+	// typing, a paste or a spell-check pick. A stale event (keys in flight) changes nothing.
+	applyNativeEdit(edit: HostEdit): boolean {
+		const flow = this.#editingFlow();
+		const question = flow?.questions[flow.tab];
+		if (!flow || !question) return false;
+		if (!this.#field(flow, question).applyHostEdit(edit)) return false;
+		flow.error = undefined;
+		this.#onChange();
+		return true;
+	}
+
+	// ⌘Z/⌃Z on the freeform field.
+	undoEdit(): boolean {
+		const flow = this.#editingFlow();
+		const question = flow?.questions[flow.tab];
+		if (!flow || !question) return false;
+		this.#field(flow, question).undo();
+		flow.error = undefined;
+		this.#onChange();
+		return true;
 	}
 
 	// Digits pick within the current question (or Submit/Cancel on the review tab), as in the native flow.
@@ -319,11 +349,28 @@ export class TernAskDialog {
 		return flow && flow.requestId === undefined && flow.editing ? flow : undefined;
 	}
 
+	// The node that owns the caret while the freeform editor is open; the bridge hands it to Tern as `focus`.
+	// Without it Tern has no field to anchor its hidden text area to, and a phone never raises the keyboard.
+	get focusId(): string | undefined {
+		return this.#editingFlow() ? ASK_EDITOR_ID : undefined;
+	}
+
+	// The open editor's field for `question`, created on first use from a saved answer so reopening edits what
+	// the row already shows instead of silently starting over.
+	#field(flow: PendingFlow, question: DialogQuestion): DraftEditor {
+		let field = flow.fields.get(question.id);
+		if (!field) {
+			field = new DraftEditor({ text: flow.custom.get(question.id) ?? "" });
+			flow.fields.set(question.id, field);
+		}
+		return field;
+	}
+
 	// Saves the freeform text as the answer for the current question and advances. Empty text is rejected.
 	#saveInput(flow: PendingFlow): boolean {
 		const question = flow.questions[flow.tab];
 		if (!question) return false;
-		const text = (flow.drafts.get(question.id) ?? "").trim();
+		const text = this.#field(flow, question).text.trim();
 		if (!text) {
 			flow.error = "Type an answer, or press esc to close.";
 			this.#onChange();
@@ -331,7 +378,7 @@ export class TernAskDialog {
 		}
 		flow.custom.set(question.id, text);
 		if (question.type !== "multi") flow.selected.delete(question.id);
-		flow.drafts.delete(question.id);
+		flow.fields.delete(question.id);
 		flow.editing = false;
 		flow.error = undefined;
 		// Multi-choice keeps the tab so more options can be picked; single-choice advances like the native flow.
@@ -349,13 +396,13 @@ export class TernAskDialog {
 			// A saved multi-choice text toggles off with Space; otherwise the editor opens.
 			if (question.type === "multi" && trigger === "toggle" && flow.custom.has(question.id)) {
 				flow.custom.delete(question.id);
+				flow.fields.delete(question.id);
 				flow.error = undefined;
 				this.#onChange();
 				return true;
 			}
-			// Reopening a saved freeform answer edits it instead of starting from an empty field and
-			// silently replacing the answer the user can still see on the row.
-			if (!flow.drafts.has(question.id) && flow.custom.has(question.id)) flow.drafts.set(question.id, flow.custom.get(question.id)!);
+			// The field is created from the saved answer, so reopening edits what the row already shows.
+			this.#field(flow, question);
 			flow.editing = true;
 			flow.error = undefined;
 			this.#onChange();
@@ -394,7 +441,7 @@ export class TernAskDialog {
 			questions,
 			selected: new Map(),
 			custom: new Map(),
-			drafts: new Map(),
+			fields: new Map(),
 			editing: false,
 			tab: 0,
 			option: questions.map(() => 0),
@@ -467,7 +514,9 @@ export class TernAskDialog {
 		const cursor = flow.option[qi] ?? 0;
 		const selected = flow.selected.get(question.id);
 		const freeform = question.options.find((option) => option.freeform);
-		const draft = flow.drafts.get(question.id) ?? flow.custom.get(question.id);
+		const field = flow.fields.get(question.id);
+		const draft = field?.text ?? flow.custom.get(question.id);
+		const editing = flow.editing && freeform !== undefined && field !== undefined;
 		return [
 			{ id: `ask-q-${qi}-prompt`, k: "text", p: { role: "pi.ask.prompt", text: `${question.prompt}${question.required ? "" : " (optional)"}`, wrap: "soft" } },
 			{
@@ -476,11 +525,18 @@ export class TernAskDialog {
 				p: { role: "pi.ask.options", selected: `${OPTION_PREFIX}${qi}:${cursor}` },
 				c: question.options.map((option, oi) => this.#optionItem(flow, question, qi, oi, cursor, selected, sending)),
 			},
-			// Tern item detail is single-line. A long freeform answer would be clipped there, so the
-			// editor's live draft gets its own soft-wrapped line below the rows.
-			...(freeform && (flow.editing || draft)
-				? [{ id: `ask-freeform-${qi}`, k: "text", p: { role: "pi.ask.freeform", text: `${flow.editing ? "Editing" : "Your answer"}: ${draft ?? ""}${flow.editing ? "▏" : ""}`, tone: "accent", wrap: "soft" } }]
-				: []),
+			// The open editor is a real field, not a text row: Tern draws its caret and anchors the IME — and
+			// with it the phone's on-screen keyboard — to the field named by `focus`. A saved answer goes back
+			// to a soft-wrapped row, because Tern item detail is single-line and would clip a long one.
+			...(editing && field
+				? [{
+					id: ASK_EDITOR_ID,
+					k: "editor",
+					p: { role: "pi.ask.editor", text: field.text, cursor: field.cursor, anchor: field.anchor, placeholder: ASK_EDITOR_PLACEHOLDER, maxLines: 4 },
+				}]
+				: draft
+					? [{ id: `ask-freeform-${qi}`, k: "text", p: { role: "pi.ask.freeform", text: `Your answer: ${draft}`, tone: "accent", wrap: "soft" } }]
+					: []),
 		];
 	}
 
@@ -499,7 +555,7 @@ export class TernAskDialog {
 			return {
 				id,
 				k: "item",
-				p: { role: "pi.ask.option", label: `${cursorMark} ${option.label}`, detail: "", tone: flow.custom.has(question.id) || flow.drafts.has(question.id) ? "accent" : "muted", hint, disabled: sending, ...click },
+				p: { role: "pi.ask.option", label: `${cursorMark} ${option.label}`, detail: "", tone: flow.custom.has(question.id) || flow.fields.has(question.id) ? "accent" : "muted", hint, disabled: sending, ...click },
 			};
 		}
 		const on = selected?.has(option.value) ?? false;

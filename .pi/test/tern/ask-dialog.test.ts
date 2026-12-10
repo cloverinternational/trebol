@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { TernAskDialog, type AskEventBus, ASK_SUBMIT_ID, ASK_CANCEL_ID } from "../../lib/tern/ask-dialog.ts";
+import { TernAskDialog, type AskEventBus, ASK_SUBMIT_ID, ASK_CANCEL_ID, ASK_EDITOR_ID } from "../../lib/tern/ask-dialog.ts";
 import { PI_ASK_CSS } from "../../lib/tern/ask-style.ts";
 import { createRemoteAskRuntime, PI_ASK_STARTED_EVENT, PI_ASK_SUBMIT_EVENT, PI_ASK_SUBMIT_RESULT_EVENT, PI_ASK_COMPLETED_EVENT } from "../../../extensions/ask-user/src/remote-ask.ts";
 
@@ -46,6 +46,20 @@ const QUESTIONS = [
 
 function started(flowId = "tool:1", questions = QUESTIONS) {
 	return { version: 1, flowId, toolCallId: "1", source: "tool", title: "Plan", questions, createdAt: 0 };
+}
+
+// The freeform answer's node wherever it sits in the card: the dock draws it as a real field while the
+// editor is open, and the phone's keyboard (Tern's IME) can only anchor to that field.
+function editorNode(dialog: TernAskDialog): { k?: string; p?: { text?: string; cursor?: number } } | undefined {
+	const walk = (nodes: any[]): any => {
+		for (const node of nodes) {
+			if (node?.id === ASK_EDITOR_ID) return node;
+			const hit = walk(node?.c ?? []);
+			if (hit) return hit;
+		}
+		return undefined;
+	};
+	return walk(dialog.nodes() as any[]);
 }
 
 function setup() {
@@ -265,14 +279,16 @@ describe("TernAskDialog", () => {
 			{ id: "scope", label: "Scope", prompt: "Which?", type: "single", required: true, options: [{ value: "s", label: "S", freeform: false }] },
 		] as any));
 		dialog.selectNumber(1);
-		expect(JSON.stringify(dialog.nodes())).toContain("\"text\":\"Editing: ▏\"");
+		expect(editorNode(dialog)).toMatchObject({ k: "editor", p: { text: "", cursor: 0 } });
+		expect(dialog.focusId).toBe(ASK_EDITOR_ID);
 		dialog.input("I");
 		dialog.input(" ");
 		dialog.input("want");
 		dialog.backspace();
 		dialog.input("t");
-		expect(JSON.stringify(dialog.nodes())).toContain("\"text\":\"Editing: I want▏\"");
+		expect(editorNode(dialog)).toMatchObject({ k: "editor", p: { text: "I want", cursor: 6 } });
 		expect(dialog.confirmCurrent()).toBe(true);
+		expect(dialog.focusId).toBeUndefined();
 		expect(JSON.stringify(dialog.nodes())).toContain("Which?");
 		dialog.selectNumber(1);
 		dialog.moveTab(1);
@@ -298,9 +314,46 @@ describe("TernAskDialog", () => {
 		expect(dialog.cancel()).toBe(true);
 		expect(events.sent.filter((e) => e.channel === PI_ASK_SUBMIT_EVENT)).toHaveLength(0);
 		expect(JSON.stringify(dialog.nodes())).toContain("\"text\":\"Your answer: draft\"");
+		// Reopening restores the field with the saved draft and the caret at its end, ready to keep typing.
 		dialog.selectNumber(1);
-		dialog.input(" ");
-		expect(JSON.stringify(dialog.nodes())).toContain("\"text\":\"Editing: draft ▏\"");
+		expect(editorNode(dialog)).toMatchObject({ k: "editor", p: { text: "draft", cursor: 5 } });
+	});
+
+	it("native edits move the caret and splice the answer instead of appending", () => {
+		const { events, dialog } = setup();
+		events.emit(PI_ASK_STARTED_EVENT, started("tool:native", [
+			{ id: "reason", label: "Reason", prompt: "Why?", type: "single", required: true, options: [{ value: "freeform", label: "Type answer", freeform: true }] },
+		] as any));
+		dialog.selectNumber(1);
+		dialog.input("ac");
+		// A tap places the caret between the two characters; typing there inserts, it does not append.
+		expect(dialog.applyNativeEdit({ from: 1, to: 1, text: "", cursor: 1, len: 2 })).toBe(true);
+		expect(dialog.applyNativeEdit({ from: 1, to: 1, text: "b", cursor: 2, len: 2 })).toBe(true);
+		expect(editorNode(dialog)).toMatchObject({ p: { text: "abc", cursor: 2 } });
+		// A stale event (keys in flight) is dropped.
+		expect(dialog.applyNativeEdit({ from: 0, to: 3, text: "x", cursor: 1, len: 9 })).toBe(false);
+		expect(editorNode(dialog)).toMatchObject({ p: { text: "abc" } });
+		// Saving a single-question flow lands on the review tab; Submit is still the only thing that sends.
+		expect(dialog.confirmCurrent()).toBe(true);
+		expect(dialog.submit()).toBe(true);
+		expect(events.sent.find((e) => e.channel === PI_ASK_SUBMIT_EVENT)?.data.response).toEqual({
+			kind: "answer",
+			answers: { reason: { customText: "abc" } },
+			mode: "submit",
+		});
+	});
+
+	it("undo on the freeform field empties it, and an empty save is still rejected", () => {
+		const { dialog, events } = setup();
+		events.emit(PI_ASK_STARTED_EVENT, started("tool:undo", [
+			{ id: "reason", label: "Reason", prompt: "Why?", type: "single", required: true, options: [{ value: "freeform", label: "Type answer", freeform: true }] },
+		] as any));
+		dialog.selectNumber(1);
+		dialog.input("typed");
+		expect(dialog.undoEdit()).toBe(true);
+		expect(editorNode(dialog)).toMatchObject({ p: { text: "" } });
+		expect(dialog.confirmCurrent()).toBe(false);
+		expect(events.sent.filter((e) => e.channel === PI_ASK_SUBMIT_EVENT)).toHaveLength(0);
 	});
 
 	it("required freeform answer counts as answered on the review tab", () => {
@@ -322,7 +375,7 @@ describe("TernAskDialog", () => {
 		const { events, dialog } = setup();
 		events.emit(PI_ASK_STARTED_EVENT, started("tool:custom"));
 		expect(dialog.selectNumber(3)).toBe(true);
-		expect(JSON.stringify(dialog.nodes())).toContain("\"text\":\"Editing: ▏\"");
+		expect(editorNode(dialog)).toMatchObject({ k: "editor", p: { text: "" } });
 		dialog.input("mine");
 		dialog.confirmCurrent();
 		// Scope now holds only the typed text; the choice it replaced is gone.

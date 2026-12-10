@@ -28,6 +28,8 @@ export interface TernCapabilities {
 	features: string[];
 	apc: number;
 	credits: number;
+	/** The pane's width in columns at handshake time; `resize` events update it. */
+	cols?: number;
 }
 
 export type TspWriter = (data: string) => void;
@@ -226,6 +228,9 @@ export function detectTern(input: string): TernCapabilities | null {
 		features: stringArray(b.features),
 		apc: typeof b.apc === "number" ? b.apc : APC_LIMIT,
 		credits: typeof b.credits === "number" && b.credits > 0 ? b.credits : DEFAULT_CREDITS,
+		// The width the pane already has. A pane that opens on a phone never resizes, so this is the only
+		// chance the surface gets to draw at the width it will actually be seen at.
+		...(typeof b.cols === "number" && b.cols > 0 ? { cols: b.cols } : {}),
 	};
 }
 

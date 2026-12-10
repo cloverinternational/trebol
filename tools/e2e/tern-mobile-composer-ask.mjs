@@ -67,7 +67,9 @@ function askDialog(columns, mutate) {
 		createdAt: 0,
 	});
 	mutate?.(dialog);
-	return dialog.nodes(columns);
+	// The bridge names the freeform editor in the frame's `focus` op; a fixture that omits it would draw a
+	// dim caret and prove nothing about the field a phone types into.
+	return { dock: dialog.nodes(columns), focus: dialog.focusId ?? "composer" };
 }
 
 function editorDialog(columns) {
@@ -92,7 +94,7 @@ function editorDialog(columns) {
 	});
 	dialog.toggle(0, 0);
 	dialog.input("Return arrives as CRLF on iOS");
-	return dialog.nodes(columns);
+	return { dock: dialog.nodes(columns), focus: dialog.focusId ?? "composer" };
 }
 
 const transcript = [
@@ -112,12 +114,12 @@ const composer = composerNodes({
 });
 
 const scenarios = [
-	{ name: "composer-mobile", width: 390, height: 844, dock: composer },
-	{ name: "ask-question-mobile", width: 390, height: 844, dock: askDialog(48) },
-	{ name: "ask-multi-mobile", width: 390, height: 844, dock: askDialog(48, (dialog) => { dialog.toggle(0, 1); dialog.moveTab(1); dialog.toggle(1, 0); }) },
-	{ name: "ask-review-mobile", width: 390, height: 844, dock: askDialog(48, (dialog) => { dialog.toggle(0, 1); dialog.moveTab(1); dialog.toggle(1, 0); dialog.moveTab(1); }) },
-	{ name: "ask-editor-mobile", width: 390, height: 844, dock: editorDialog(48) },
-	{ name: "ask-review-wide", width: 1200, height: 900, dock: askDialog(90, (dialog) => { dialog.toggle(0, 1); dialog.moveTab(1); dialog.toggle(1, 0); dialog.moveTab(1); }) },
+	{ name: "composer-mobile", width: 390, height: 844, dock: composer, focus: "composer", expectField: true },
+	{ name: "ask-question-mobile", width: 390, height: 844, ...askDialog(48) },
+	{ name: "ask-multi-mobile", width: 390, height: 844, ...askDialog(48, (dialog) => { dialog.toggle(0, 1); dialog.moveTab(1); dialog.toggle(1, 0); }) },
+	{ name: "ask-review-mobile", width: 390, height: 844, ...askDialog(48, (dialog) => { dialog.toggle(0, 1); dialog.moveTab(1); dialog.toggle(1, 0); dialog.moveTab(1); }) },
+	{ name: "ask-editor-mobile", width: 390, height: 844, ...editorDialog(48), expectField: true },
+	{ name: "ask-review-wide", width: 1200, height: 900, ...askDialog(90, (dialog) => { dialog.toggle(0, 1); dialog.moveTab(1); dialog.toggle(1, 0); dialog.moveTab(1); }) },
 ];
 
 const dir = mkdtempSync(join(tmpdir(), "tern-mobile-"));
@@ -140,7 +142,7 @@ try {
 		const surface = new TernInlineSurface((chunk) => writes.push(chunk), `mobile-${scenario.name}`, 10_000);
 		surface.open(scenario.name);
 		surface.stylesheet("composer", PI_COMPOSER_CSS);
-		surface.render(transcript, scenario.dock);
+		surface.render(transcript, scenario.dock, scenario.focus);
 		const file = join(output, `${scenario.name}.jsonl`);
 		writeFileSync(file, writes.flatMap(parseTspMessages).map((message, index) => JSON.stringify({
 			t: index * 16,
@@ -156,6 +158,14 @@ try {
 		const tree = ctl("tree .sf-dock *");
 		writeFileSync(join(output, `${scenario.name}.tree.json`), JSON.stringify(tree, null, 2));
 		if (!tree.nodes?.length) throw new Error(`No native nodes rendered for ${scenario.name}`);
+		// A phone can only raise its keyboard for a field Tern actually drew and focused.
+		if (scenario.expectField) {
+			const field = tree.nodes.find((node) => node.role === "textbox");
+			if (!field) throw new Error(`No textbox in the dock for ${scenario.name}`);
+			if (!String(field.class ?? "").split(/\s+/).includes("focused")) {
+				throw new Error(`The textbox in ${scenario.name} is not focused: ${field.class}`);
+			}
+		}
 		console.log(JSON.stringify({ scenario: scenario.name, width: scenario.width, screenshot: ctl(`shot ${scenario.name}`) }));
 	}
 } finally {

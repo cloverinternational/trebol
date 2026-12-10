@@ -168,7 +168,7 @@ function startTsp(): void {
 			if (capabilities) {
 				connecting = true;
 				clearTimeout(probeTimer);
-				void connect(capabilities.credits, capabilities.apc, capabilities.kinds).catch((error: unknown) => {
+				void connect(capabilities.credits, capabilities.apc, capabilities.kinds, capabilities.cols).catch((error: unknown) => {
 					process.stderr.write(`[tern: failed to start Pi session: ${error instanceof Error ? error.message : String(error)}]\n`);
 					restore();
 					process.exitCode = 1;
@@ -194,7 +194,7 @@ function startTsp(): void {
 	};
 
 	const uiTrace = process.env.PI_TERN_UI_TRACE === "0" ? undefined : createUiTrace(join(getAgentDir(), "tern-trace"));
-	const connect = async (credits: number, apc: number, kinds: string[]): Promise<void> => {
+	const connect = async (credits: number, apc: number, kinds: string[], cols: number | undefined): Promise<void> => {
 		// One bus shared by extensions (ask-user's remote-ask runtime) and the bridge's ask dialog.
 		const events = createEventBus();
 		const cwd = process.cwd();
@@ -248,6 +248,8 @@ function startTsp(): void {
 			credits,
 			apc,
 			kinds,
+			// The pane's width from the handshake: a pane that opens on a phone never sends a resize.
+			cols,
 			onClose: restore,
 			// Records the raw Pi event stream (one {at, event} JSON line each) for replay tests; off unless set.
 			// Dogfooding UI trace (on unless PI_TERN_UI_TRACE=0): event types and per-render rows in ~/.pi/agent/tern-trace/.

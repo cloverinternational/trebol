@@ -175,6 +175,8 @@ describe("PiTernBridge native editing events", () => {
 		return { bridge, writes, session };
 	}
 	const ev = (body: Record<string, unknown>) => ({ verb: "e", body: { sf: "pi", id: "composer", ...body } }) as never;
+	// Tern's own event when the pane gains or loses width; it carries no field id.
+	const resize = (cols: number) => ({ verb: "e", body: { sf: "pi", ev: "resize", cols } });
 
 	it("advertises the same features as OMP 18.13.1's hello", () => {
 		expect([...PI_TSP_FEATURES]).toEqual(["edit", "undo", "send"]);
@@ -229,6 +231,26 @@ describe("PiTernBridge native editing events", () => {
 		await bridge.handle({ verb: "e", body: { sf: "pi", id: "send", ev: "action", act: "submit" } } as never);
 		expect(session.prompts).toEqual(["hello from mobile"]);
 		expect(bridge.draft).toBe("");
+	});
+
+	it("a pane that opens on a phone draws the touch Send in its first frame", () => {
+		// No resize ever arrives for a pane that is already narrow, so the handshake width has to seed
+		// the dock before the first render.
+		const writes: string[] = [];
+		const bridge = new PiTernBridge(fakeSession(), { write: (d) => writes.push(d), surfaceId: "pi", credits: 1000, cols: 55 });
+		bridge.start("pi");
+		expect(tree(writes).get("send")?.p).toMatchObject({ role: "pi.composer.send", text: "Send", actions: { click: "submit" } });
+	});
+
+	it("a pane that narrows to a phone redraws Send as a labelled touch target", () => {
+		const { bridge, writes } = make();
+		const sendNode = () => tree(writes).get("send")?.p ?? {};
+		expect(sendNode()).toMatchObject({ role: "omp.composer.send", keys: ["enter"] });
+		bridge.handle(resize(44) as never);
+		// Not just the width: Tern has to receive the new node, or the pane keeps a keycap a phone cannot press.
+		expect(sendNode()).toMatchObject({ role: "pi.composer.send", text: "Send", actions: { click: "submit" } });
+		bridge.handle(resize(120) as never);
+		expect(sendNode()).toMatchObject({ role: "omp.composer.send", keys: ["enter"] });
 	});
 
 	it("ignores events for other ids", () => {
