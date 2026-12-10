@@ -112,7 +112,7 @@ the deprecated aliases only as a fallback, resolved per value:
 | Used for | Canonical | Deprecated alias | Default |
 | --- | --- | --- | --- |
 | Bearer token | `HOJA_TOKEN` | `LINEAR_TOKEN` | none — reads and writes report unavailability |
-| GraphQL endpoint | `HOJA_API_URL` | `LINEAR_API_URL` | `https://app.hoja.work/graphql` |
+| GraphQL endpoint | `HOJA_API_URL` | `LINEAR_API_URL` | none — set `https://clover.hoja.work/graphql` |
 
 Precedence is per value, so `HOJA_TOKEN` together with `LINEAR_API_URL` and the
 reverse are both valid. A variable exported as an empty or whitespace-only
@@ -127,11 +127,14 @@ process did not source leaves the tools unavailable, and that is reported as a
 credential problem rather than a network failure. Tests:
 `.pi/test/claw/hoja-credentials.test.ts`.
 
-The default endpoint moved from `https://hoja.clover4.app/graphql` to
-`https://app.hoja.work/graphql`: the old host answers 404 for every path
-(including `/`), which surfaced as a misleading `Hoja HTTP 404` when no URL
-variable was exported. A deployment on another host sets `HOJA_API_URL` and is
-unaffected.
+There is no built-in default. The retired host `https://hoja.clover4.app/graphql`
+now answers 404/521 for every path (including `/`), and the shared
+`https://app.hoja.work/graphql` answers 401 for a valid API token. The tenant
+host for this deployment is `https://clover.hoja.work/graphql`, verified
+2026-11-09 by running `{ viewer { id name } }` with the stored key. Export
+`HOJA_API_URL=https://clover.hoja.work/graphql` in the environment that launches
+Pi (claw reads the process environment only); the bundled `hoja` MCP server
+(`~/.local/bin/hoja-mcp`) hard-codes the same host.
 
 ## Where work is filed
 
