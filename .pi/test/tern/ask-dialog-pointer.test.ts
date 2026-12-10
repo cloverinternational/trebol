@@ -3,6 +3,7 @@ import {
 	ASK_BACK_ID,
 	ASK_CANCEL_ID,
 	ASK_EDITOR_CLOSE_ID,
+	ASK_EDITOR_ID,
 	ASK_EDITOR_SAVE_ID,
 	ASK_NEXT_ID,
 	ASK_OPTIONS_ID,
@@ -255,7 +256,9 @@ describe("TernAskDialog pointer input", () => {
 	it("a tap on the freeform row opens the editor instead of advancing", () => {
 		const { dialog } = setup();
 		expect(dialog.handleAction(option(0, 2))).toBe(true);
-		expect(rendered(dialog)).toContain("\"text\":\"Editing: ▏\"");
+		// The editor is a field, not a text row: it is the node the caret and the phone's keyboard anchor to.
+		expect(rendered(dialog)).toContain(`"id":"${ASK_EDITOR_ID}","k":"editor"`);
+		expect(dialog.focusId).toBe(ASK_EDITOR_ID);
 		expect(rendered(dialog)).toContain("Which scope?");
 	});
 

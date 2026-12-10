@@ -117,6 +117,13 @@ describe("TSP parsing and detection", () => {
 		expect(detectTern(DA1 + HELLO_REPLY)).toBeNull();
 	});
 
+	it("keeps the pane width the hello reports, and leaves it unset when absent", () => {
+		// A pane that opens on a phone never resizes, so this is the only width the surface ever hears.
+		expect(detectTern(HELLO_REPLY.replace('"credits":2', '"credits":2,"cols":55') + DA1)).toMatchObject({ cols: 55 });
+		expect(detectTern(HELLO_REPLY + DA1)).not.toHaveProperty("cols");
+		expect(detectTern(HELLO_REPLY.replace('"credits":2', '"credits":2,"cols":0') + DA1)).not.toHaveProperty("cols");
+	});
+
 	it("does not probe inside multiplexers or when TERN_TSP=0", () => {
 		expect(shouldProbe({})).toBe(true);
 		expect(shouldProbe({ TERN_TSP: "0" })).toBe(false);

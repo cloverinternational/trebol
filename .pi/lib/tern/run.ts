@@ -211,7 +211,7 @@ function startTsp(): void {
 				connecting = true;
 				clearTimeout(probeTimer);
 				const sentBlobs = paintSkeleton(capabilities.credits, capabilities.apc, capabilities.kinds);
-				void connect(capabilities.credits, capabilities.apc, capabilities.kinds, sentBlobs).catch((error: unknown) => {
+				void connect(capabilities.credits, capabilities.apc, capabilities.kinds, sentBlobs, capabilities.cols).catch((error: unknown) => {
 					process.stderr.write(`[tern: failed to start Pi session: ${error instanceof Error ? error.message : String(error)}]\n`);
 					restore();
 					process.exitCode = 1;
@@ -237,7 +237,7 @@ function startTsp(): void {
 			}, ESC_FLUSH_MS);
 	};
 
-	const connect = async (credits: number, apc: number, kinds: string[], sentBlobs: string[]): Promise<void> => {
+	const connect = async (credits: number, apc: number, kinds: string[], sentBlobs: string[], cols: number | undefined): Promise<void> => {
 		const pi = await loadPi();
 		const { createAgentSessionRuntime, createEventBus, getAgentDir, initTheme } = pi.sdk;
 		const { PiTernBridge } = pi.bridge;
@@ -304,6 +304,8 @@ function startTsp(): void {
 			// Adopt the skeleton Tern already shows; the logo blob went out with it.
 			surface,
 			sentBlobs,
+			// The pane's width from the handshake: a pane that opens on a phone never sends a resize.
+			cols,
 			onClose: restore,
 			// Records the raw Pi event stream (one {at, event} JSON line each) for replay tests; off unless set.
 			// Dogfooding UI trace (on unless PI_TERN_UI_TRACE=0): event types and per-render rows in ~/.pi/agent/tern-trace/.

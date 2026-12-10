@@ -5,6 +5,7 @@ import { PI_COMPOSER_CSS } from "../../lib/tern/composer-style.ts";
 import { TERN_WORK_CSS } from "../../lib/tern/work-style.ts";
 import { TERN_MARKDOWN_CSS } from "../../lib/tern/markdown-style.ts";
 import { PI_ASK_CSS } from "../../lib/tern/ask-style.ts";
+import { PI_ASK_STARTED_EVENT } from "../../../extensions/ask-user/src/remote-ask.ts";
 import { removeRunningWork, setRunningWork } from "../../lib/ui/running-work-store.ts";
 
 interface FakeOptions {
@@ -123,11 +124,35 @@ const modelText = (writes: Writes) => {
 	return spans?.map((s) => s.t).join("");
 };
 
-function make(session: ReturnType<typeof fakeSession>, extra: { workspace?: string; onClose?: () => void } = {}) {
+function make(session: ReturnType<typeof fakeSession>, extra: { workspace?: string; onClose?: () => void; events?: ReturnType<typeof askBus> } = {}) {
 	const writes: Writes = [];
 	const bridge = new PiTernBridge(session, { write: (d) => writes.push(d), surfaceId: "pi", credits: 1000, ...extra });
 	bridge.start("pi");
 	return { bridge, writes };
+}
+
+// The id the last `focus` op named: what Tern anchors its caret, IME and on-screen keyboard to.
+function lastFocus(writes: Writes): string | undefined {
+	let focus: string | undefined;
+	for (const w of writes) {
+		if (!w.startsWith(`${ESC}_tsp;f;`)) continue;
+		const body = parseTspMessages(w)[0]?.body as { ops: unknown[][] };
+		for (const op of body.ops) if (op[0] === "focus") focus = op[1] === null ? undefined : String(op[1]);
+	}
+	return focus;
+}
+
+function askBus() {
+	const handlers = new Map<string, Array<(d: unknown) => void>>();
+	return {
+		emit(channel: string, data: unknown) {
+			for (const h of handlers.get(channel) ?? []) h(data);
+		},
+		on(channel: string, handler: (d: unknown) => void) {
+			handlers.set(channel, [...(handlers.get(channel) ?? []), handler]);
+			return () => handlers.set(channel, (handlers.get(channel) ?? []).filter((h) => h !== handler));
+		},
+	};
 }
 
 describe("resumed session", () => {
@@ -659,5 +684,43 @@ describe("Tern regions and dock structure", () => {
 		const count = writes.length;
 		bridge.escape();
 		expect(writes.length).toBe(count);
+	});
+});
+
+describe("ask dialog freeform focus", () => {
+	const FREE = {
+		version: 1, flowId: "f", toolCallId: "f", source: "tool", title: "Why", createdAt: 0,
+		questions: [{ id: "reason", label: "Reason", prompt: "Why?", type: "single", required: true, options: [{ value: "freeform", label: "Type answer", freeform: true }] }],
+	};
+
+	// The bug this covers: the ask card replaces the composer in the dock, so the only field left is the
+	// freeform editor. If it is a text row and `focus` still names the absent composer, a phone has no field
+	// to focus and never raises its keyboard, however physically typed text reaches the pty.
+	it("draws the freeform editor as a field and names it in the same frame's focus op", () => {
+		const events = askBus();
+		const { bridge, writes } = make(fakeSession(), { events });
+		events.emit(PI_ASK_STARTED_EVENT, FREE);
+		// The card is up, the composer is gone, and nothing in the dock is a field yet.
+		expect(replay(writes).has("composer")).toBe(false);
+		expect(replay(writes).has("ask-editor")).toBe(false);
+		// The digit opens the freeform row, as a keyboard or a tap on that row does.
+		bridge.appendDraft("1");
+		const nodes = replay(writes);
+		expect(nodes.get("ask-editor")).toMatchObject({ k: "editor", p: { text: "", cursor: 0 } });
+		// Tern only anchors the IME to a field that exists in the view the focus op ships with.
+		const focus = lastFocus(writes);
+		expect(focus).toBe("ask-editor");
+		expect(nodes.has(focus!)).toBe(true);
+		// A native edit (a tap placing the caret, or typing over a selection) reaches that field, not the composer.
+		bridge.handle({ verb: "e", body: { ev: "edit", id: "ask-editor", from: 0, to: 0, text: "because", cursor: 7, len: 0 } });
+		expect(replay(writes).get("ask-editor")?.p?.text).toBe("because");
+	});
+
+	it("leaves the composer as the focus when no freeform editor is open", () => {
+		const events = askBus();
+		const { bridge, writes } = make(fakeSession(), { events });
+		events.emit(PI_ASK_STARTED_EVENT, FREE);
+		expect(replay(writes).has("ask-editor")).toBe(false);
+		expect(lastFocus(writes)).toBe("composer");
 	});
 });

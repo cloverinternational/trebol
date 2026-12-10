@@ -43,7 +43,7 @@ import { PI_CONTEXT_CSS } from "./context-style.ts";
 import { TERN_MARKDOWN_CSS } from "./markdown-style.ts";
 import { projectTaskView, type TaskView, type TaskViewSessionManager } from "./task-view.ts";
 import { buildTaskRows, taskRowCounts, TASK_LIVE_QUESTIONS, TASK_LIVE_ROWS } from "./task-rows.ts";
-import { ASK_OPTIONS_ID, TernAskDialog, type AskEventBus } from "./ask-dialog.ts";
+import { ASK_EDITOR_ID, ASK_OPTIONS_ID, TernAskDialog, type AskEventBus } from "./ask-dialog.ts";
 import { TernBtwCard } from "./btw-card.ts";
 import { TernExtensionUI, UI_PROMPT_INPUT_ID, UI_PROMPT_LIST_ID } from "./ext-ui.ts";
 import { createClipboard, imageExtension } from "./clipboard.ts";
@@ -1234,6 +1234,8 @@ export interface BridgeOptions {
 	surface?: TernInlineSurface;
 	/** Blob ids the runner already sent on that surface (the logo), so they are not sent twice. */
 	sentBlobs?: readonly string[];
+	/** The pane's width at handshake time. A pane that is already a phone never resizes. */
+	cols?: number;
 	onClose?: () => void;
 	// Observes every Pi session event before projection (run.ts records them when PI_TERN_EVENT_LOG is set).
 	onEvent?: (event: PiEventLike) => void;
@@ -1432,6 +1434,9 @@ export class PiTernBridge {
 
 	constructor(session: PiSessionLike, options: BridgeOptions) {
 		this.#session = session;
+		// Seed the width before the first frame: a pane that opens on a phone is never resized afterwards,
+		// so a 100-column assumption would draw a desktop composer the device cannot press.
+		if (options.cols !== undefined && options.cols > 0) this.#columns = options.cols;
 		this.#mcpManager = new McpController({
 			host: () => readMcpHost(String(this.#session.sessionManager?.getSessionId?.() ?? "")),
 			snapshot: () => ({ tools: this.#session.getAllTools?.() ?? [], active: this.#session.getActiveToolNames?.() ?? [], connected: readMcpStatus(this.#session.sessionManager?.getSessionId?.() as string | undefined)?.connected }),
@@ -2605,7 +2610,10 @@ export class PiTernBridge {
 			}
 		}
 		const gitFocus = this.#gitView && this.#gitFocus ? (this.#gitFocus === "summary" ? "git-summary" : "git-body-field") : undefined;
-		const focus = this.#ui.focusId ?? (this.#workViewId !== undefined ? "bg-search" : undefined) ?? (this.#stepInspector ? "work-inspector-search" : undefined) ?? (this.#mcpManager.open ? this.#mcpManager.focusId : undefined) ?? gitFocus ?? (this.#treePickerOpen ? "session-tree-picker" : this.#modelPickerOpen ? "model-picker-sheet" : "composer");
+		// The ask dialog's freeform editor owns the caret while it is open: it is the only field in the dock
+		// then (the card replaces the composer), and Tern anchors its hidden text area — the phone's keyboard —
+		// to the focused field. Naming the missing composer would leave a touch device nothing to type into.
+		const focus = this.#dialog?.focusId ?? this.#ui.focusId ?? (this.#workViewId !== undefined ? "bg-search" : undefined) ?? (this.#stepInspector ? "work-inspector-search" : undefined) ?? (this.#mcpManager.open ? this.#mcpManager.focusId : undefined) ?? gitFocus ?? (this.#treePickerOpen ? "session-tree-picker" : this.#modelPickerOpen ? "model-picker-sheet" : "composer");
 		const transcript = this.#projector.nodes(this.#toolOutputExpanded, { currentTask: this.#currentTask(), messageFocus: this.#messageFocus, editing: this.#editing?.itemId, busy: this.#busy, cwd: this.#session.sessionManager?.getCwd?.() });
 		// The git sheet replaces the composer, as OMP's fullscreen git app does; hiding the dock also gives the
 		// full sheet the whole pane instead of leaving the composer under it.
@@ -3290,8 +3298,14 @@ export class PiTernBridge {
 		if (this.#contextView && msg.verb === "e" && (msg.body.ev === "edit" || msg.body.ev === "key" || msg.body.ev === "paste")) {
 			this.#closeContextView();
 		}
-		// Native editing (hello features edit/undo/send) on the composer and an extension prompt's text field,
-		// the two editor/input fields Pi draws. Each event goes to the field it names.
+		// Native editing (hello features edit/undo/send) on every `editor`/`input` field Pi draws: the ask
+		// dialog's freeform answer, the composer and an extension prompt's text field. Each event goes to the
+		// field it names.
+		if (msg.verb === "e" && msg.body.id === ASK_EDITOR_ID) {
+			if (msg.body.ev === "edit") this.#dialog?.applyNativeEdit(msg.body as unknown as HostEdit);
+			else if (msg.body.ev === "undo") this.#dialog?.undoEdit();
+			return undefined;
+		}
 		if (msg.verb === "e" && msg.body.id === UI_PROMPT_INPUT_ID) {
 			if (msg.body.ev === "edit") this.#ui.applyNativeEdit(msg.body as unknown as HostEdit);
 			else if (msg.body.ev === "undo") this.#ui.editText((field) => field.undo());
@@ -3323,8 +3337,13 @@ export class PiTernBridge {
 			return undefined;
 		}
 		if (msg.verb === "e" && msg.body.ev === "resize" && typeof msg.body.cols === "number" && msg.body.cols > 0) {
+			// A phone is the resize that matters: the composer switches Send from OMP's keycap to a labelled
+			// touch target at 56 columns. Crossing that breakpoint either way has to reach Tern, or the pane
+			// keeps the keycap a phone cannot press (or a keycap gone after the window came back). Every
+			// other surface only redraws when a sheet owns the dock.
+			const crossed = (msg.body.cols < 56) !== (this.#columns < 56);
 			this.#columns = msg.body.cols;
-			if (this.#dialog?.active || this.#gitView || this.#contextView || this.#workViewId !== undefined) this.#render();
+			if (crossed || this.#dialog?.active || this.#gitView || this.#contextView || this.#workViewId !== undefined) this.#render();
 		}
 		if (msg.verb === "e" && msg.body.ev === "action" && msg.body.id === UI_PROMPT_LIST_ID) {
 			this.#ui.action(msg.body.act);

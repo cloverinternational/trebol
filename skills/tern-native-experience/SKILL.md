@@ -82,6 +82,16 @@ session generation. Overlay `modal: true` blocks pointer input, not PTY keys:
 route BOTH native edit events and raw keys, bracketed/clipboard paste, undo,
 send and Escape. A modal must not leak input into the chat composer.
 
+A card that accepts live text must draw a real `editor` or `input` node and own
+the `focus` op naming it. Tern anchors the caret and its IME — and with it a
+phone's on-screen keyboard — to the focused field; keys reach the pty either
+way, so a text row that only looks like a field works on a desktop and is
+untypable on a phone. A dock that replaces the composer must not leave `focus`
+pointing at the removed node. With the `edit` feature advertised, route that
+field's `edit`/`undo` events by id. Prove it in a real 390 px window: the dock
+tree must show `role="textbox"` **and** `.focused`, since an unfocused editor
+still draws a dim caret.
+
 Keep draft text, attachments, selection and caret intact when peeking at work or
 closing a manager. Escape unwinds the innermost view first; display accurate
 shortcuts. Test arrow keys, Unicode, selection, undo, copy/paste, multiline and

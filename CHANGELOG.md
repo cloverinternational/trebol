@@ -211,6 +211,35 @@ Release metadata is kept in `package.json`, `update-manifest.json`, and this fil
 
 ### Fixed
 
+- A Pi pane that opens on a phone now draws the touch composer from its first frame. The runner always
+  assumed 100 columns and only learned the real width from `resize`, which Tern never sends for a pane
+  whose width did not change: entering from a phone therefore drew a desktop composer, and the whole
+  `<56`-column breakpoint (labelled Send, tappable target) never applied. `detectTern` now keeps the `cols`
+  the hello reports and the runner seeds the bridge with it before the first render. Guarded by a hello
+  test and a bridge test that opens at 55 columns.
+
+- A Tern pane that narrows to a phone now draws the composer's Send as a labelled touch target instead of
+  keeping OMP's `⏎` keycap. `resize` only set the bridge's column count and re-rendered when a sheet owned
+  the dock, so the dock kept whatever Send it drew when the pane opened on a desktop: on a phone the only
+  control was a keycap that cannot be pressed, and a send typed on the on-screen keyboard had nothing to
+  tap. Crossing the 56-column breakpoint now re-renders in both directions, so a window that comes back
+  also regains its keycap. Guarded by a bridge test that narrows to 44 columns and back.
+
+- The ask dialog's free-form answer is a real Tern field. The card replaces the composer in the dock, so
+  every frame still named the removed `composer` in its `focus` op and drew the answer as a text row: on a
+  phone there was nothing to focus, and tapping "Type something" opened an editor with no on-screen
+  keyboard. The dialog now draws `ask-editor` as an `editor` and owns the focus naming it, and routes that
+  field's native `edit`/`undo` events — caret placement, selection replacement, undo — through
+  `DraftEditor`, so typing keeps reaching the dialog with the `edit` feature advertised. Guarded by a
+  bridge test asserting the focus id exists in the frame that ships it, unit tests for the field and its
+  edits, and the 390 px fixture requiring `role="textbox"` with `.focused`.
+
+- The Hoja endpoint guidance now names the live tenant host `https://clover.hoja.work/graphql`
+  instead of the dead `hoja.clover4.app` host and the shared `app.hoja.work` host that rejects a
+  valid API token with 401. The client still has no baked default (tokens authenticate per tenant),
+  so `HOJA_API_URL` remains required; only the comment, the hint example and
+  `docs/reference/hoja-task-publication.md` changed.
+
 - The transcript and the composer draw their prose in the UI face instead of the terminal face. Tern draws every
   surface in the terminal font by default and a scoped program sheet cannot restyle its region, so
   `.pi/lib/tern/composer-style.ts` now sets `--sans` where the text is drawn — every `.sf-md .md` (answers, user
