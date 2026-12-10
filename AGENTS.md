@@ -641,6 +641,29 @@ When adding a new top-level package, extension, persistent entry type, hook
 group, or user-facing command, add it to the relevant tables above in the same
 patch. This is a contract, not optional documentation.
 
+## Checkout hygiene
+
+This checkout is the running Trebol install, and its updater
+(`extensions/swarm-update/extension.ts`, `updateLocalCheckout`) is
+fast-forward-only: it refuses whenever `git status --porcelain
+--untracked-files=no` is non-empty **or** `main` is ahead of `origin/main`.
+Leaving edits uncommitted here does not just delay an update — the next
+`git reset origin/main` "fix" converts local commits into a permanently dirty
+tree, which is how this checkout stayed blocked from 2026-11-09 to 2026-12-10.
+
+Therefore, in this checkout every agent must:
+
+1. Do exploratory or feature work in a worktree (`git worktree add`), never in
+   the main checkout. Existing per-topic worktrees live at
+   `/home/robert/trebol-*`.
+2. If an edit must land here, commit it in the same session and push `main`
+   the same day: only `main == origin/main` with a clean tree keeps the
+   updater silent.
+3. Never "fix" a blocked update with `git reset --hard`, `git checkout -- .`,
+   `git clean -fd`, or an unmanaged stash. Prove uncommitted content is backed
+   up first: `git log --all --find-object=$(git hash-object FILE)` returning
+   nothing means it exists in no ref and discarding loses it.
+
 ## Tern work
 
 Conversation input in `.pi/lib/tern/bridge.ts` follows native Pi: ordinary Enter
