@@ -1166,6 +1166,10 @@ contracts here:
   `@pi-swarm/runtime-contracts`) must be in `build:runtime`;
 - anything imported at runtime is in root or package `dependencies`, never
   `devDependencies`;
+- the Pi SDK (`@earendil-works/*`, `typebox`) is the one exception: it stays a
+  devDependency so a clone never loads a second Pi. Pi's loader supplies it to
+  extensions; code Node runs directly (`.pi/lib/tern/run.ts`) must call
+  `registerHostSdkFallback()` (`.pi/lib/tools/pi-dist.ts`) before importing it;
 - nothing under `vendor/` is imported at runtime (submodules are empty in a
   package clone); `ask_user_question` is the in-tree fork for that reason;
 - on a machine that also opens this repo as a project, use the local-path

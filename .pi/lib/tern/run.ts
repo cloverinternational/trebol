@@ -29,7 +29,9 @@ const BOOT = bootGeneration(Date.now(), uptime());
 // Everything that is not needed to paint. The pane used to stay blank until this graph (the Pi SDK alone is
 // ~2,300 modules) and every extension had loaded; now it starts loading the moment the hello is written and the
 // startup skeleton is drawn while it loads (artifacts/tern-0.9.40/06-startup.md).
-function loadPi() {
+async function loadPi() {
+	// A `pi install` clone has no SDK of its own; this must be in place before the first SDK import.
+	(await import("../tools/pi-dist.ts")).registerHostSdkFallback();
 	return Promise.all([
 		import("@earendil-works/pi-coding-agent"),
 		import("@earendil-works/pi-tui"),

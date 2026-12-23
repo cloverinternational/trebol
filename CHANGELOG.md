@@ -18,6 +18,12 @@ Release metadata is kept in `package.json`, `update-manifest.json`, and this fil
   The completion brief adds each answer with its evidence. The brief is kept at or under 24,000 bytes by shortening
   its longest text. The artifact title is cut to 80 characters.
 
+### Fixed
+
+- Bare `pi` in Tern starts from a `pi install git:…` clone. Pi installs packages with `--omit=dev`, so the clone has
+  no Pi SDK and the runner stopped with "Cannot find package '@earendil-works/pi-coding-agent'". It now falls back to
+  the SDK inside the installed Pi (`.pi/lib/tools/pi-dist.ts`); a checkout with its own copy still uses that one.
+
 ## [0.11.2] - 2026-12-01
 
 ### Fixed
